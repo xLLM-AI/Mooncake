@@ -88,6 +88,10 @@ class ResourceTracker {
 
 class RealClient : public PyClient {
    public:
+    // Foreground classic TCP/Ascend memory transfers use SDK-owned buffers
+    // and master-issued I/O admission deadlines.
+    static constexpr unsigned kOwnedStoreTransferVersion = 1;
+
     RealClient();
     ~RealClient();
 

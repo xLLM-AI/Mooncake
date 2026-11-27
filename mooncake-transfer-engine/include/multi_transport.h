@@ -184,6 +184,9 @@ class MultiTransport {
 #endif
 
    private:
+    // Failed admissions can outlive descriptor reaping. Failed, unconfirmed
+    // staging is never reused within this engine; the staging pool caps bytes.
+    std::vector<std::shared_ptr<void>> unconfirmed_store_buffers_;
     std::shared_ptr<TransferMetadata> metadata_;
     std::string local_server_name_;
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;

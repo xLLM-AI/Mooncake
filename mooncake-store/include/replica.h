@@ -365,7 +365,10 @@ struct DfsReplicaData {
 struct MemoryDescriptor {
     AllocatedBuffer::Descriptor buffer_descriptor;
     struct_pack::compatible<SegmentLocality, 1> locality;
-    YLT_REFL(MemoryDescriptor, buffer_descriptor, locality);
+    // Populated only by PutStart/UpsertStart for the exact processing replica.
+    struct_pack::compatible<uint64_t, 2> write_admission_ttl_ms;
+    YLT_REFL(MemoryDescriptor, buffer_descriptor, locality,
+             write_admission_ttl_ms);
 };
 
 struct NoFDescriptor {

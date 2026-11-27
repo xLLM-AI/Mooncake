@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <iterator>
 #include <map>
@@ -92,6 +93,10 @@ inline bool IsValidClusterIdComponent(const std::string& cluster_id) {
     }
     return true;
 }
+// Keep a separate tail for backend work already admitted at a Store deadline.
+// This is an availability policy, not a hardware cancellation guarantee.
+inline constexpr auto kStoreTransferFailureLease = std::chrono::seconds(120);
+inline constexpr auto kStoreTransferWait = std::chrono::seconds(60);
 static constexpr uint64_t DEFAULT_DEFAULT_KV_LEASE_TTL =
     10000;  // in milliseconds
 static constexpr uint64_t DEFAULT_KV_SOFT_PIN_TTL_MS =

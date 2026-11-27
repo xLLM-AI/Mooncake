@@ -277,6 +277,15 @@ Status TransferEngine::freeBatchID(BatchID batch_id) {
     return impl_->freeBatchID(batch_id);
 }
 
+void TransferEngine::retainStoreBufferBacking(std::shared_ptr<void> backing) {
+    impl_->retainStoreBufferBacking(std::move(backing));
+}
+
+void TransferEngine::retainStoreBatchBuffer(BatchID batch_id,
+                                            std::shared_ptr<void> owner) {
+    Transport::toBatchDesc(batch_id).store_buffer_owner = std::move(owner);
+}
+
 int TransferEngine::getNotifies(
     std::vector<TransferMetadata::NotifyDesc>& notifies) {
     return impl_->getNotifies(notifies);
@@ -935,6 +944,15 @@ Status TransferEngine::freeBatchID(BatchID batch_id) {
     } else {
         return impl_->freeBatchID(batch_id);
     }
+}
+
+void TransferEngine::retainStoreBufferBacking(std::shared_ptr<void> backing) {
+    impl_->retainStoreBufferBacking(std::move(backing));
+}
+
+void TransferEngine::retainStoreBatchBuffer(BatchID batch_id,
+                                            std::shared_ptr<void> owner) {
+    Transport::toBatchDesc(batch_id).store_buffer_owner = std::move(owner);
 }
 
 Status TransferEngine::submitTransfer(

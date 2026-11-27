@@ -155,7 +155,7 @@ TransferExecutorBase::ExecuteResult AsyncTransferExecutor::execute(
         disconnect(local_engine_idx, target_adxl_engine_name,
                    kDefaultDisconnectTime);
     }
-    return {.ret = -1, .status = status, .retryable = true};
+    return {.ret = -1, .status = status, .retryable = status != adxl::TIMEOUT};
 }
 
 void AsyncTransferExecutor::queryThreadLoop() {
@@ -228,6 +228,7 @@ void AsyncTransferExecutor::markBatchFailed(QueryBatch& batch,
         LOG(ERROR) << reason;
     }
     for (auto* slice : batch.slices) {
+        slice->ascend_direct.unsafe_terminal = true;
         slice->markFailed();
     }
     handleTaskFinished();

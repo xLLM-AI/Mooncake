@@ -282,6 +282,11 @@ class TransferEngine {
     // callers must retain borrowed buffers until a separate safe boundary.
     Status freeBatchID(BatchID batch_id);
 
+    // Classic Store staging: keep its registration backing until the engine's
+    // transports have stopped. A batch owner is attached before submission.
+    void retainStoreBufferBacking(std::shared_ptr<void> backing);
+    void retainStoreBatchBuffer(BatchID batch_id, std::shared_ptr<void> owner);
+
     int getNotifies(std::vector<TransferMetadata::NotifyDesc>& notifies);
 
     // RDMA success means queued on the notification QP, not remote delivery.

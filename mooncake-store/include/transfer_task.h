@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +24,8 @@
 #include "nof/nvmeof_initiator.h"
 
 namespace mooncake {
+class ClientBufferAllocator;
+class StoreTransferBuffer;
 
 /**
  * @brief Transfer strategy enumeration
@@ -247,13 +250,18 @@ class FilereadOperationState : public OperationState {
  */
 class TransferEngineOperationState : public OperationState {
    public:
-    TransferEngineOperationState(TransferEngine& engine, BatchID batch_id,
-                                 size_t batch_size)
+    TransferEngineOperationState(
+        TransferEngine& engine, BatchID batch_id, size_t batch_size,
+        std::shared_ptr<StoreTransferBuffer> buffer = {},
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max())
         : engine_(engine),
           tent_engine_(engine.getTentEngine().get()),
           batch_id_(batch_id),
           batch_size_(batch_size),
-          start_ts_(getCurrentTimeInMilli()) {}
+          start_ts_(getCurrentTimeInMilli()),
+          buffer_(std::move(buffer)),
+          deadline_(deadline) {}
 
     ~TransferEngineOperationState();
 
@@ -280,6 +288,8 @@ class TransferEngineOperationState : public OperationState {
     BatchID batch_id_;
     size_t batch_size_;
     const int64_t start_ts_;
+    std::shared_ptr<StoreTransferBuffer> buffer_;
+    std::chrono::steady_clock::time_point deadline_;
 };
 
 /**
@@ -381,6 +391,8 @@ struct MemcpyOperation {
 struct MemcpyTask {
     std::vector<MemcpyOperation> operations;
     std::shared_ptr<MemcpyOperationState> state;
+    std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::time_point::max();
 
     MemcpyTask(std::vector<MemcpyOperation> ops,
                std::shared_ptr<MemcpyOperationState> s)
@@ -632,7 +644,9 @@ class TransferSubmitter {
     std::optional<TransferFuture> submit(
         const Replica::Descriptor& replica, std::vector<Slice>& slices,
         TransferRequest::OpCode op_code, void* ptr = nullptr, size_t size = 0,
-        TransferIntent intent = TransferIntent::kUnspecified);
+        TransferIntent intent = TransferIntent::kUnspecified,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
 
     /**
      * @brief Submit a range read: read [src_offset, src_offset+size) from
@@ -641,12 +655,16 @@ class TransferSubmitter {
     std::optional<TransferFuture> submitRangeRead(
         const Replica::Descriptor& replica, std::vector<Slice>& slices,
         uint64_t src_offset,
-        TransferIntent intent = TransferIntent::kUnspecified);
+        TransferIntent intent = TransferIntent::kUnspecified,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
 
     std::optional<TransferFuture> submitRangeWrite(
         const Replica::Descriptor& replica, std::vector<Slice>& slices,
         uint64_t dst_offset,
-        TransferIntent intent = TransferIntent::kUnspecified);
+        TransferIntent intent = TransferIntent::kUnspecified,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
 
     TransferEngine::ScatterTransferOperation submitScatter(
         const std::vector<TransferEngine::ScatterTransferRange>& transfers);
@@ -658,7 +676,9 @@ class TransferSubmitter {
         const std::vector<Replica::Descriptor>& replicas,
         std::vector<std::vector<Slice>>& all_slices,
         TransferRequest::OpCode op_code,
-        TransferIntent intent = TransferIntent::kUnspecified);
+        TransferIntent intent = TransferIntent::kUnspecified,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
 
     std::optional<TransferFuture> submit_batch_get_offload_object(
         const std::string& transfer_engine_addr,
@@ -669,6 +689,7 @@ class TransferSubmitter {
         OffloadBufferAccess buffer_access,
         TransferIntent intent = TransferIntent::kUnspecified);
 
+    [[nodiscard]] bool usesOwnedStoreTransfers() const;
     [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
 
     /**
@@ -690,6 +711,9 @@ class TransferSubmitter {
     // the lifetime of the TransferSubmitter, so we avoid calling
     // engine_.getLocalIpAndPort() (which allocates a string) on every transfer.
     const std::string local_endpoint_;
+    std::mutex store_buffer_mutex_;
+    std::shared_ptr<ClientBufferAllocator> store_buffer_allocator_;
+    bool store_buffer_registration_failed_ = false;
     std::unique_ptr<MemcpyWorkerPool> memcpy_pool_;
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
     NofMetric* nof_metric_ = nullptr;
@@ -723,10 +747,14 @@ class TransferSubmitter {
     std::optional<TransferFuture> submitMemcpyOperation(
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, const TransferRequest::OpCode op_code,
-        uint64_t src_offset = 0);
+        uint64_t src_offset = 0,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
 
     std::optional<TransferFuture> submitMemcpyOperations(
-        std::vector<MemcpyOperation> operations);
+        std::vector<MemcpyOperation> operations,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
 
     /**
      * @brief Submit NoF (NVMe-oF) operation asynchronously
@@ -743,17 +771,23 @@ class TransferSubmitter {
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, const TransferRequest::OpCode op_code,
         uint64_t src_offset = 0,
-        TransferIntent intent = TransferIntent::kUnspecified);
+        TransferIntent intent = TransferIntent::kUnspecified,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
 
     std::optional<TransferFuture> submitMemoryReadOperation(
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, uint64_t src_offset,
-        TransferIntent intent = TransferIntent::kUnspecified);
+        TransferIntent intent = TransferIntent::kUnspecified,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
 
     std::optional<TransferFuture> submitMemoryWriteOperation(
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, uint64_t dst_offset,
-        TransferIntent intent = TransferIntent::kUnspecified);
+        TransferIntent intent = TransferIntent::kUnspecified,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
 
     std::optional<TransferFuture> submitFileReadOperation(
         const Replica::Descriptor& replica, std::vector<Slice>& slices,
@@ -767,7 +801,10 @@ class TransferSubmitter {
 
     std::optional<TransferFuture> submitTransfer(
         std::vector<TransferRequest>& requests,
-        TransferIntent intent = TransferIntent::kUnspecified);
+        TransferIntent intent = TransferIntent::kUnspecified,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max(),
+        bool protect_store_buffers = false);
 };
 
 }  // namespace mooncake

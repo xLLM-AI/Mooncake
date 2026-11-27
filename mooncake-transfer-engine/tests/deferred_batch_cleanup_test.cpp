@@ -83,6 +83,7 @@ class ControlledTransport final : public Transport {
     // A poll-driven backend publishes its completion only when queried.
     std::atomic<bool> complete_on_query{false};
     bool publish_finished = true;
+    bool report_unconfirmed_terminal = false;
     bool counter_completion = true;
 
     bool supportsBatchCompletionCounter() const override {
@@ -123,8 +124,10 @@ class ControlledTransport final : public Transport {
         status.transferred_bytes = success;
         status.s = TransferStatusEnum::WAITING;
         if (success + failed == task.slice_count) {
-            status.s = failed ? TransferStatusEnum::FAILED
-                              : TransferStatusEnum::COMPLETED;
+            status.s = report_unconfirmed_terminal
+                           ? TransferStatusEnum::TIMEOUT
+                           : (failed ? TransferStatusEnum::FAILED
+                                     : TransferStatusEnum::COMPLETED);
             if (publish_finished) {
                 __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
             }
@@ -205,6 +208,35 @@ void expect_reclaimed(MultiTransport& transport, const Batch& batch,
     EXPECT_EQ(counts.deleted.load(), 1);
     EXPECT_EQ(counts.slices.load(), batch.slices.size());
     EXPECT_TRUE(counts.hook_before_slice.load());
+}
+
+TEST(DeferredBatchCleanupTest, StoreStagingOutlivesUnconfirmedCompletion) {
+    for (bool uncertain : {false, true}) {
+        ControlledTransport backend;
+        backend.report_unconfirmed_terminal = uncertain;
+        CleanupCounts counts;
+        std::weak_ptr<int> staging;
+        {
+            std::string name = "store-staging";
+            MultiTransport transport(nullptr, name);
+            const auto batch = make_batch(transport, backend, counts);
+            auto owner = std::make_shared<int>(7);
+            staging = owner;
+            batch.desc->store_buffer_owner = std::move(owner);
+            ASSERT_TRUE(Peer::free(transport, batch.id, [&] {
+                            counts.deleted.fetch_add(1);
+                        }).IsBatchCleanupDeferred());
+            ASSERT_FALSE(staging.expired());
+            if (uncertain) {
+                batch.slices[0]->markFailed();
+            } else {
+                batch.slices[0]->markSuccess();
+            }
+            expect_reclaimed(transport, batch, counts);
+            EXPECT_EQ(staging.expired(), !uncertain);
+        }
+        EXPECT_TRUE(staging.expired());
+    }
 }
 
 TEST(DeferredBatchCleanupTest,

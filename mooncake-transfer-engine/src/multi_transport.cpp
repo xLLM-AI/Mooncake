@@ -120,6 +120,13 @@ MultiTransport::~MultiTransport() {
     if (deferred_cleanup_thread_.joinable()) {
         deferred_cleanup_thread_.join();
     }
+    transport_map_.clear();
+    // At transport shutdown we can drop the remaining Store owners, including
+    // batches with no terminal publication. Leave other callers' policy alone.
+    for (auto& [_, owner] : batch_owners_) {
+        if (owner->store_buffer_owner)
+            owner->cleanup_expired.store(true, std::memory_order_release);
+    }
 }
 
 MultiTransport::BatchID MultiTransport::allocateBatchID(size_t batch_size) {
@@ -130,11 +137,11 @@ MultiTransport::BatchID MultiTransport::allocateBatchID(
     size_t batch_size, std::shared_ptr<TransferCancellation> cancellation) {
     // Linearize allocation against cancellation without a stale BatchID
     // callback. The descriptor retains the same gate through queued execution.
-    std::optional<TransferCancellation::Admission> admission;
-    if (cancellation) {
-        admission.emplace(cancellation->acquireAdmission());
-        if (!admission->admitted) return static_cast<BatchID>(-1);
-    }
+    if (cancellation && cancellation->isCancelled())
+        return static_cast<BatchID>(-1);
+    // Allocation is admitted at the check above. Do not hold the operation
+    // mutex while publishing the ID under the cleanup mutex; submissions and
+    // physical I/O still check the same cancellation gate independently.
     // Keep the original teardown policy for batches never handed back by
     // their caller; only explicit cleanup is allowed to delete their metadata.
     auto owner =
@@ -203,10 +210,12 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
             "BatchID is invalid because cleanup has already been deferred");
     }
 
-    // Handing back an unconfirmed batch closes queued I/O admission now,
-    // rather than allowing new vendor calls throughout its cleanup lease.
-    Transport::toBatchDesc(batch_id).io_admission_closed.store(
-        true, std::memory_order_release);
+    // Store's admission gate also covers TCP lanes. Close it before handing
+    // back the descriptor, but do not claim already admitted I/O retired.
+    auto& desc = Transport::toBatchDesc(batch_id);
+    desc.io_admission_closed.store(true, std::memory_order_release);
+    if (desc.store_buffer_owner && desc.cancellation)
+        desc.cancellation->cancel();
     Status status = tryFreeBatchID(batch_id, before_delete);
     if (status.ok()) return status;
     // Cleanup-query failures do not abandon the batch. The reaper owns
@@ -261,6 +270,34 @@ Status MultiTransport::tryFreeBatchID(
                     continue;
                 }
             }
+        }
+        if (batch_desc.store_buffer_owner) {
+            // is_finished is a software completion flag; Ascend TIMEOUT can
+            // set it while the device still accesses the staging allocation.
+            if (__atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE) == 0)
+                continue;
+            TransferStatus store_status{};
+            const auto queried =
+                getTransferStatus(batch_id, task_id, store_status);
+            if (!queried.ok()) {
+                busy = true;
+                continue;
+            }
+            if (store_status.s == TransferStatusEnum::TIMEOUT) {
+                if (__atomic_load_n(&task.success_slice_count,
+                                    __ATOMIC_ACQUIRE) +
+                        __atomic_load_n(&task.failed_slice_count,
+                                        __ATOMIC_ACQUIRE) ==
+                    __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE)) {
+                    batch_desc.store_buffer_unconfirmed = true;
+                    continue;
+                }
+                busy = true;
+            } else if (store_status.s != TransferStatusEnum::COMPLETED &&
+                       store_status.s != TransferStatusEnum::FAILED) {
+                busy = true;
+            }
+            continue;
         }
         if (!has_query_state &&
             (__atomic_load_n(&task.is_finished, __ATOMIC_ACQUIRE) ||
@@ -348,6 +385,12 @@ Status MultiTransport::tryFreeBatchID(
     if (before_delete) {
         before_delete();
     }
+    if (batch_desc.store_buffer_unconfirmed) {
+        unconfirmed_store_buffers_.push_back(
+            std::move(batch_desc.store_buffer_owner));
+        LOG(ERROR) << "Store batch " << batch_id
+                   << " retired in software only; quarantining staging";
+    }
     deleteBatchID(batch_id);
     return Status::OK();
 }
@@ -392,6 +435,9 @@ bool MultiTransport::forceFreeBatchID(
                << "; late callbacks retain their own slices; expiry is not "
                   "hardware cancellation";
     if (before_delete) before_delete();
+    if (desc.store_buffer_owner)
+        unconfirmed_store_buffers_.push_back(
+            std::move(desc.store_buffer_owner));
     deleteBatchID(batch_id);
     ++forced_cleanup_batches_;
     return true;

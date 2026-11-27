@@ -1139,6 +1139,59 @@ ReplicateConfig DfsOnlyConfig() {
     return config;
 }
 
+TEST_F(MasterServiceTest, StoreReadFailureTailIsOptIn) {
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 1000;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    const auto tenant = TenantId::Default();
+    const std::string key = "store-read-admission";
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    ASSERT_TRUE(
+        service.PutStart(context.client_id, key, tenant, 1024, replicate));
+    ASSERT_TRUE(
+        service.PutEnd(context.client_id, key, tenant, ReplicaType::MEMORY));
+
+    const auto legacy = service.GetReplicaList(key, tenant);
+    ASSERT_TRUE(legacy);
+    EXPECT_FALSE(legacy->transfer_ttl_ms.has_value());
+    EXPECT_EQ(legacy->lease_ttl_ms, config.default_kv_lease_ttl);
+
+    const auto owned = service.BatchGetReplicaList({key}, tenant, true);
+    ASSERT_EQ(owned.size(), 1u);
+    ASSERT_TRUE(owned.front());
+    ASSERT_TRUE(owned.front()->transfer_ttl_ms.has_value());
+    EXPECT_EQ(*owned.front()->transfer_ttl_ms, config.default_kv_lease_ttl);
+    EXPECT_EQ(
+        owned.front()->lease_ttl_ms,
+        config.default_kv_lease_ttl +
+            std::chrono::milliseconds(kStoreTransferFailureLease).count());
+}
+
+TEST_F(MasterServiceTest, FailedStoreWriteDoesNotImmediatelyReuseReplica) {
+    MasterService service;
+    const auto segment = PrepareSimpleSegment(service);
+    ReplicateConfig config;
+    constexpr auto kSize = 1024;
+    auto first = service.PutStart(segment.client_id, "store-old",
+                                  TenantId::Default(), kSize, config);
+    ASSERT_TRUE(first.has_value());
+    const auto& memory = first->front().get_memory_descriptor();
+    ASSERT_TRUE(memory.write_admission_ttl_ms.has_value());
+    EXPECT_GT(*memory.write_admission_ttl_ms, 0u);
+    ASSERT_TRUE(service.PutRevoke(segment.client_id, "store-old",
+                                  TenantId::Default(), ReplicaType::MEMORY));
+    EXPECT_FALSE(service.GetReplicaList("store-old", TenantId::Default()));
+    auto second = service.PutStart(segment.client_id, "store-new",
+                                   TenantId::Default(), kSize, config);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_NE(memory.buffer_descriptor.buffer_address_,
+              second->front()
+                  .get_memory_descriptor()
+                  .buffer_descriptor.buffer_address_);
+}
+
 TEST_F(MasterServiceTest, DfsOnlyLifecyclePathsReleaseTheExtent) {
     const auto dfs_root = (std::filesystem::temp_directory_path() /
                            ("master_dfs_only_" + std::to_string(::getpid())))

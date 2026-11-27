@@ -96,6 +96,9 @@ struct GetReplicaListResponse {
     // this field.
     struct_pack::compatible<std::string, 1> resolved_tenant_id;
 
+    // Time allowed for new Store transfer admission (without the failure tail).
+    struct_pack::compatible<uint64_t, 2> transfer_ttl_ms;
+
     GetReplicaListResponse() : lease_ttl_ms(0) {}
     GetReplicaListResponse(
         std::vector<Replica::Descriptor>&& replicas_param,
@@ -106,7 +109,7 @@ struct GetReplicaListResponse {
           object_checksum(object_checksum_param) {}
 };
 YLT_REFL(GetReplicaListResponse, replicas, lease_ttl_ms, object_checksum,
-         resolved_tenant_id);
+         resolved_tenant_id, transfer_ttl_ms);
 
 struct CachedQueryResultResponse {
     bool success;

@@ -636,6 +636,8 @@ class Transport {
         // Submission must not leave deferred tasks pointing into a caller's
         // temporary request vector. Keep each submission contiguous/stable.
         std::vector<std::shared_ptr<std::vector<TransferRequest>>> requests;
+        std::shared_ptr<void> store_buffer_owner;
+        bool store_buffer_unconfirmed = false;
 
         // Track batch progress and notifies waiters
         std::atomic<bool> has_failure{false};

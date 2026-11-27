@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <async_simple/Promise.h>
+#include <glog/logging.h>
 
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "ha_metric_manager.h"
