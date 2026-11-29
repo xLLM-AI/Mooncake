@@ -479,7 +479,8 @@ class MasterService {
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
     auto PutRevoke(const UUID& client_id, const std::string& key,
-                   const TenantId& tenant_id, ReplicaType replica_type)
+                   const TenantId& tenant_id, ReplicaType replica_type,
+                   std::optional<UUID> write_attempt = std::nullopt)
         -> tl::expected<void, ErrorCode>;
 
     /**

@@ -73,7 +73,13 @@ namespace {
 using Peer = MultiTransportBatchTestPeer;
 using Clock = std::chrono::steady_clock;
 
-enum class QueryError { None, Context, InvalidArgument, NotImplemented };
+enum class QueryError {
+    None,
+    Context,
+    InvalidArgument,
+    NotImplemented,
+    Throws
+};
 
 class ControlledTransport final : public Transport {
    public:
@@ -108,6 +114,9 @@ class ControlledTransport final : public Transport {
                     return Status::InvalidArgument("injected query failure");
                 case QueryError::NotImplemented:
                     return Status::NotImplemented("injected query failure");
+                case QueryError::Throws:
+                    throw std::runtime_error(
+                        "injected backend query exception");
                 case QueryError::None:
                     break;
             }
@@ -208,6 +217,21 @@ void expect_reclaimed(MultiTransport& transport, const Batch& batch,
     EXPECT_EQ(counts.deleted.load(), 1);
     EXPECT_EQ(counts.slices.load(), batch.slices.size());
     EXPECT_TRUE(counts.hook_before_slice.load());
+}
+
+TEST(DeferredBatchCleanupTest, ThrowingQueryDoesNotLoseCleanupOwnership) {
+    ControlledTransport backend;
+    backend.error.store(QueryError::Throws);
+    CleanupCounts counts;
+    std::string name = "throwing-query";
+    MultiTransport transport(nullptr, name);
+    const auto batch = make_batch(transport, backend, counts);
+    ASSERT_TRUE(Peer::free(transport, batch.id, [&] {
+                    counts.deleted.fetch_add(1);
+                }).IsBatchCleanupDeferred());
+    backend.error.store(QueryError::None);
+    batch.slices[0]->markSuccess();
+    expect_reclaimed(transport, batch, counts);
 }
 
 TEST(DeferredBatchCleanupTest, StoreStagingOutlivesUnconfirmedCompletion) {

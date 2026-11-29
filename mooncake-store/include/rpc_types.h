@@ -18,8 +18,9 @@ using WeightRpcResult =
 struct ObjectMeta {
     std::string key;
     std::optional<uint64_t> object_checksum;
+    struct_pack::compatible<UUID, 6> write_attempt;
 };
-YLT_REFL(ObjectMeta, key, object_checksum);
+YLT_REFL(ObjectMeta, key, object_checksum, write_attempt);
 
 enum class ReplicaActionType {
     ADD = 0,

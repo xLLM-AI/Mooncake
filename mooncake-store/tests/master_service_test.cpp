@@ -1162,11 +1162,74 @@ TEST_F(MasterServiceTest, StoreReadFailureTailIsOptIn) {
     ASSERT_EQ(owned.size(), 1u);
     ASSERT_TRUE(owned.front());
     ASSERT_TRUE(owned.front()->transfer_ttl_ms.has_value());
+    const auto removed = service.Remove(key, tenant, /*force=*/true);
+    ASSERT_FALSE(removed.has_value());
+    EXPECT_EQ(removed.error(), ErrorCode::OBJECT_HAS_LEASE);
     EXPECT_EQ(*owned.front()->transfer_ttl_ms, config.default_kv_lease_ttl);
     EXPECT_EQ(
         owned.front()->lease_ttl_ms,
         config.default_kv_lease_ttl +
             std::chrono::milliseconds(kStoreTransferFailureLease).count());
+}
+
+TEST_F(MasterServiceTest, ShortStoreWriteWindowKeepsNonzeroAdmission) {
+    for (int release_seconds : {2, 120, 121}) {
+        MasterServiceConfig settings;
+        settings.put_start_discard_timeout_sec = 1;
+        settings.put_start_release_timeout_sec = release_seconds;
+        MasterService service(settings);
+        const auto segment = PrepareSimpleSegment(service);
+        auto result =
+            service.PutStart(segment.client_id, "short-write-window",
+                             TenantId::Default(), 1024, ReplicateConfig{});
+        ASSERT_TRUE(result.has_value());
+        const auto& ttl =
+            result->front().get_memory_descriptor().write_admission_ttl_ms;
+        ASSERT_TRUE(ttl.has_value());
+        EXPECT_EQ(*ttl, 1000u);
+    }
+}
+
+TEST_F(MasterServiceTest, ProtectedWriteFinalizationIsAttemptScoped) {
+    MasterService service;
+    const auto segment = PrepareSimpleSegment(service);
+    const auto tenant = TenantId::Default();
+    const auto writer = segment.client_id;
+    const std::string key = "retry-protected-write";
+    ReplicateConfig config;
+    config.fence_write_attempt = true;
+
+    auto first = service.PutStart(writer, key, tenant, 1024, config);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(first->front().write_attempt);
+    const auto old_attempt = *first->front().write_attempt;
+    ASSERT_TRUE(service.PutRevoke(writer, key, tenant, ReplicaType::MEMORY,
+                                  old_attempt));
+    auto second = service.UpsertStart(writer, key, tenant, 1024, config);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(second->front().write_attempt);
+    const auto new_attempt = *second->front().write_attempt;
+    ASSERT_NE(old_attempt, new_attempt);
+
+    ObjectMeta old_end{key, std::nullopt};
+    old_end.write_attempt = old_attempt;
+    auto ends =
+        service.BatchPutEnd(writer, {old_end}, tenant, ReplicaType::MEMORY);
+    ASSERT_EQ(ends.size(), 1u);
+    ASSERT_FALSE(ends.front());
+    EXPECT_EQ(ends.front().error(), ErrorCode::INVALID_WRITE);
+    auto late_revoke = service.PutRevoke(writer, key, tenant,
+                                         ReplicaType::MEMORY, old_attempt);
+    ASSERT_FALSE(late_revoke);
+    EXPECT_EQ(late_revoke.error(), ErrorCode::INVALID_WRITE);
+    ASSERT_FALSE(service.PutEnd(writer, key, tenant, ReplicaType::MEMORY));
+    ASSERT_FALSE(service.GetReplicaList(key, tenant));
+
+    ObjectMeta new_end{key, std::nullopt};
+    new_end.write_attempt = new_attempt;
+    ASSERT_TRUE(
+        service.UpsertEnd(writer, new_end, tenant, ReplicaType::MEMORY));
+    EXPECT_TRUE(service.GetReplicaList(key, tenant));
 }
 
 TEST_F(MasterServiceTest, FailedStoreWriteDoesNotImmediatelyReuseReplica) {

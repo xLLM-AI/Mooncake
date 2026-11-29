@@ -73,6 +73,20 @@ std::optional<size_t> GetTransportRegistrationLimit(
 
 namespace {
 
+ObjectMeta MakeWriteMeta(const std::string& key,
+                         std::optional<uint64_t> checksum,
+                         const std::vector<Replica::Descriptor>& replicas) {
+    ObjectMeta meta{key, checksum};
+    if (!replicas.empty() && replicas.front().write_attempt) {
+        meta.write_attempt = *replicas.front().write_attempt;
+    }
+    return meta;
+}
+
+bool HasWriteAttempt(const std::vector<Replica::Descriptor>& replicas) {
+    return !replicas.empty() && replicas.front().write_attempt.has_value();
+}
+
 constexpr size_t kObjectChecksumD2HChunkSize = 8 * 1024 * 1024;
 constexpr auto kInitialLeaderReadyTimeout = std::chrono::seconds(30);
 
@@ -1987,7 +2001,68 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                                        cache_used);
     }
 
+    const bool owned_reads = UsesOwnedStoreTransfers();
+    if (owned_reads) {
+        // Return staging from earlier per-key reads before submitting a
+        // capacity-sized chunk. Only one protected endpoint chunk is live
+        // here, so a large batch does not reserve its entire byte footprint.
+        for (auto& item : pending_transfers) std::get<2>(item).get();
+    }
+    const size_t staging_capacity =
+        owned_reads ? TransferSubmitter::storeStagingCapacityBytes() : 0;
     for (auto& [endpoint, group] : target_groups) {
+        if (owned_reads) {
+            for (size_t begin = 0; begin < group.indexes.size();) {
+                const size_t first_size =
+                    CalculateSliceSize(group.slices[begin]);
+                if (first_size > staging_capacity) {
+                    const auto index = group.indexes[begin];
+                    if (hot_cache_ && group.cache_used[begin])
+                        hot_cache_->ReleaseHotKey(object_keys[index]);
+                    LOG(ERROR)
+                        << "Store object exceeds staging capacity, bytes="
+                        << first_size << ", capacity=" << staging_capacity;
+                    results[index] = tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
+                    ++begin;
+                    continue;
+                }
+                size_t end = begin;
+                size_t bytes = 0;
+                std::vector<Replica::Descriptor> replicas;
+                std::vector<std::vector<Slice>> chunk;
+                while (end < group.indexes.size()) {
+                    const size_t size = CalculateSliceSize(group.slices[end]);
+                    if (size > staging_capacity - bytes) break;
+                    bytes += size;
+                    replicas.push_back(group.replicas[end]);
+                    chunk.emplace_back(std::move(group.slices[end]));
+                    ++end;
+                }
+                auto future = transfer_submitter_->submit_batch(
+                    replicas, chunk, TransferRequest::READ,
+                    TransferIntent::kForegroundGet, group.deadline);
+                if (future) future->get();
+                for (size_t j = begin; j < end; ++j) {
+                    const size_t index = group.indexes[j];
+                    const auto& key = object_keys[index];
+                    if (future) {
+                        pending_transfers.emplace_back(
+                            index, key, future->share(), group.replicas[j],
+                            group.cache_used[j]);
+                    } else {
+                        if (hot_cache_ && group.cache_used[j])
+                            hot_cache_->ReleaseHotKey(key);
+                        LOG(ERROR)
+                            << "Failed to submit Store chunk to " << endpoint
+                            << ", key=" << key << ", chunk_bytes=" << bytes;
+                        results[index] =
+                            tl::unexpected(ErrorCode::TRANSFER_FAIL);
+                    }
+                }
+                begin = end;
+            }
+            continue;
+        }
         auto future = transfer_submitter_->submit_batch(
             group.replicas, group.slices, TransferRequest::READ,
             TransferIntent::kForegroundGet, group.deadline);
@@ -2200,6 +2275,7 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     }
 
     ReplicateConfig client_cfg = AttachHostId(config);
+    if (UsesOwnedStoreTransfers()) client_cfg.fence_write_attempt = true;
     AttachHcaAffinity(client_cfg, slices);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -2243,6 +2319,11 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         return tl::unexpected(err);
     }
 
+    const auto write = MakeWriteMeta(key, object_checksum, *start_result);
+    if (UsesOwnedStoreTransfers() && !write.write_attempt) {
+        LOG(ERROR) << "master did not grant a protected write attempt: " << key;
+        return tl::unexpected(ErrorCode::INVALID_WRITE);
+    }
     ReplicaTransferSummary transfer_summary;
     for (const auto& replica : start_result.value()) {
         transfer_summary.RecordAllocatedReplica(replica);
@@ -2260,7 +2341,10 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
             if (replica.is_disk_replica()) {
                 // Store to local file if storage backend is available
                 auto disk_descriptor = replica.get_disk_descriptor();
-                PutToLocalFile(key, slices, disk_descriptor);
+                PutToLocalFile(key, slices, disk_descriptor,
+                               replica.write_attempt
+                                   ? std::optional(*replica.write_attempt)
+                                   : std::nullopt);
                 break;  // Only one disk replica is needed
             }
         }
@@ -2327,8 +2411,8 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         DetermineFinalizeDecision(client_cfg, transfer_summary);
 
     if (finalize_decision.end_type.has_value()) {
-        auto end_result = master_client_.PutEnd(
-            ObjectMeta{key, object_checksum}, *finalize_decision.end_type);
+        auto end_result =
+            master_client_.PutEnd(write, *finalize_decision.end_type);
         if (!end_result) {
             ErrorCode err = end_result.error();
             LOG(ERROR) << "Failed to end put operation: " << err;
@@ -2338,7 +2422,10 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
 
     if (finalize_decision.revoke_type.has_value()) {
         auto revoke_result =
-            master_client_.PutRevoke(key, *finalize_decision.revoke_type);
+            write.write_attempt
+                ? master_client_.RevokeWriteAttempt(
+                      write, *finalize_decision.revoke_type)
+                : master_client_.PutRevoke(key, *finalize_decision.revoke_type);
         if (!revoke_result) {
             LOG(ERROR) << "Failed to revoke put operation";
             return tl::unexpected(revoke_result.error());
@@ -2993,6 +3080,7 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     }
 
     ReplicateConfig client_cfg = AttachHostId(config);
+    if (UsesOwnedStoreTransfers()) client_cfg.fence_write_attempt = true;
     AttachHcaAffinity(client_cfg, slices);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -3018,6 +3106,11 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
         return tl::unexpected(err);
     }
 
+    const auto write = MakeWriteMeta(key, object_checksum, *start_result);
+    if (UsesOwnedStoreTransfers() && !write.write_attempt) {
+        LOG(ERROR) << "master did not grant a protected write attempt: " << key;
+        return tl::unexpected(ErrorCode::INVALID_WRITE);
+    }
     ReplicaTransferSummary transfer_summary;
     for (const auto& replica : start_result.value()) {
         transfer_summary.RecordAllocatedReplica(replica);
@@ -3033,7 +3126,10 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
             const auto& replica = *it;
             if (replica.is_disk_replica()) {
                 auto disk_descriptor = replica.get_disk_descriptor();
-                PutToLocalFile(key, slices, disk_descriptor);
+                PutToLocalFile(key, slices, disk_descriptor,
+                               replica.write_attempt
+                                   ? std::optional(*replica.write_attempt)
+                                   : std::nullopt);
                 break;
             }
         }
@@ -3099,8 +3195,8 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
         DetermineFinalizeDecision(client_cfg, transfer_summary);
     if (finalize_decision.end_type.has_value()) {
         if (before_upsert_end_for_test_) before_upsert_end_for_test_();
-        auto end_result = master_client_.UpsertEnd(
-            ObjectMeta{key, object_checksum}, *finalize_decision.end_type);
+        auto end_result =
+            master_client_.UpsertEnd(write, *finalize_decision.end_type);
         if (!end_result) {
             ErrorCode err = end_result.error();
             LOG(ERROR) << "Failed to end upsert operation: " << err;
@@ -3108,8 +3204,11 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
         }
     }
     if (finalize_decision.revoke_type.has_value()) {
-        auto revoke_result =
-            master_client_.UpsertRevoke(key, *finalize_decision.revoke_type);
+        auto revoke_result = write.write_attempt
+                                 ? master_client_.RevokeWriteAttempt(
+                                       write, *finalize_decision.revoke_type)
+                                 : master_client_.UpsertRevoke(
+                                       key, *finalize_decision.revoke_type);
         if (!revoke_result) {
             LOG(ERROR) << "Failed to revoke upsert operation";
             return tl::unexpected(revoke_result.error());
@@ -3389,6 +3488,14 @@ void Client::healDanglingLocalDiskBatchStarts(
             continue;
         }
         op.replicas = std::move(retry_responses[r].value());
+        if (config.fence_write_attempt.value_or(false) &&
+            !HasWriteAttempt(op.replicas)) {
+            op.replicas.clear();  // Do not finalize an unfenced write.
+            op.SetTerminalError(
+                ErrorCode::INVALID_WRITE, PutOperationState::MASTER_FAILED,
+                "Master did not grant a protected write attempt");
+            continue;
+        }
         op.RecordAllocatedReplicas();
         if (!HasExpectedReplicaAllocation(config, op.transfer_summary)) {
             op.SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
@@ -3400,7 +3507,9 @@ void Client::healDanglingLocalDiskBatchStarts(
 }
 
 void Client::StartBatchPut(std::vector<PutOperation>& ops,
-                           const ReplicateConfig& base_config) {
+                           const ReplicateConfig& input_config) {
+    auto base_config = input_config;
+    if (UsesOwnedStoreTransfers()) base_config.fence_write_attempt = true;
     std::vector<std::string> keys;
     std::vector<std::vector<uint64_t>> slice_lengths;
     std::vector<size_t> active_indices;
@@ -3484,6 +3593,14 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
                                 "Master failed to start put operation");
         } else {
             op.replicas = std::move(start_responses[i].value());
+            if (config.fence_write_attempt.value_or(false) &&
+                !HasWriteAttempt(op.replicas)) {
+                op.replicas.clear();  // Do not finalize an unfenced write.
+                op.SetTerminalError(
+                    ErrorCode::INVALID_WRITE, PutOperationState::MASTER_FAILED,
+                    "Master did not grant a protected write attempt");
+                continue;
+            }
             op.RecordAllocatedReplicas();
             if (!HasExpectedReplicaAllocation(config, op.transfer_summary)) {
                 op.SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
@@ -3512,7 +3629,9 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
 }
 
 void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
-                              const ReplicateConfig& base_config) {
+                              const ReplicateConfig& input_config) {
+    auto base_config = input_config;
+    if (UsesOwnedStoreTransfers()) base_config.fence_write_attempt = true;
     std::vector<std::string> keys;
     std::vector<std::vector<uint64_t>> slice_lengths;
     std::vector<size_t> active_indices;
@@ -3587,6 +3706,14 @@ void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
                                 "Master failed to start upsert operation");
         } else {
             op.replicas = std::move(start_responses[i].value());
+            if (config.fence_write_attempt.value_or(false) &&
+                !HasWriteAttempt(op.replicas)) {
+                op.replicas.clear();  // Do not finalize an unfenced write.
+                op.SetTerminalError(
+                    ErrorCode::INVALID_WRITE, PutOperationState::MASTER_FAILED,
+                    "Master did not grant a protected write attempt");
+                continue;
+            }
             op.RecordAllocatedReplicas();
             if (!HasExpectedReplicaAllocation(config, op.transfer_summary)) {
                 op.SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
@@ -3651,7 +3778,10 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 const auto& replica = *it;
                 if (replica.is_disk_replica()) {
                     auto disk_descriptor = replica.get_disk_descriptor();
-                    PutToLocalFile(op.key, op.slices, disk_descriptor);
+                    PutToLocalFile(op.key, op.slices, disk_descriptor,
+                                   replica.write_attempt
+                                       ? std::optional(*replica.write_attempt)
+                                       : std::nullopt);
                     break;  // Only one disk replica is needed
                 }
             }
@@ -4078,8 +4208,9 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         std::vector<ObjectMeta> object_metas;
         object_metas.reserve(group.indices.size());
         for (size_t i = 0; i < group.indices.size(); ++i) {
-            object_metas.emplace_back(ObjectMeta{
-                group.keys[i], ops[group.indices[i]].object_checksum});
+            const auto& op = ops[group.indices[i]];
+            object_metas.emplace_back(
+                MakeWriteMeta(op.key, op.object_checksum, op.replicas));
         }
         auto responses = master_client_.BatchPutEnd(object_metas, replica_type);
         if (responses.size() != group.keys.size()) {
@@ -4107,8 +4238,20 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         if (group.keys.empty()) {
             return;
         }
-        auto responses =
-            master_client_.BatchPutRevoke(group.keys, replica_type);
+        std::vector<tl::expected<void, ErrorCode>> responses;
+        if (UsesOwnedStoreTransfers()) {
+            std::vector<ObjectMeta> writes;
+            writes.reserve(group.indices.size());
+            for (const auto index : group.indices) {
+                const auto& op = ops[index];
+                writes.emplace_back(
+                    MakeWriteMeta(op.key, std::nullopt, op.replicas));
+            }
+            responses =
+                master_client_.BatchRevokeWriteAttempts(writes, replica_type);
+        } else {
+            responses = master_client_.BatchPutRevoke(group.keys, replica_type);
+        }
         if (responses.size() != group.keys.size()) {
             for (size_t idx : group.indices) {
                 finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
@@ -4204,7 +4347,7 @@ void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
                                          op.transfer_summary) &&
             AllAllocatedTransfersSucceeded(op.transfer_summary)) {
             successful_object_metas.emplace_back(
-                ObjectMeta{op.key, op.object_checksum});
+                MakeWriteMeta(op.key, op.object_checksum, op.replicas));
             successful_indices.emplace_back(i);
             continue;
         }
@@ -4269,7 +4412,20 @@ void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
 
     // Process failed operations that need cleanup
     if (!failed_keys.empty()) {
-        auto revoke_responses = master_client_.BatchUpsertRevoke(failed_keys);
+        std::vector<tl::expected<void, ErrorCode>> revoke_responses;
+        if (UsesOwnedStoreTransfers()) {
+            std::vector<ObjectMeta> writes;
+            writes.reserve(failed_indices.size());
+            for (const auto index : failed_indices) {
+                const auto& op = ops[index];
+                writes.emplace_back(
+                    MakeWriteMeta(op.key, std::nullopt, op.replicas));
+            }
+            revoke_responses = master_client_.BatchRevokeWriteAttempts(
+                writes, ReplicaType::ALL);
+        } else {
+            revoke_responses = master_client_.BatchUpsertRevoke(failed_keys);
+        }
         if (revoke_responses.size() != failed_keys.size()) {
             LOG(ERROR) << "BatchUpsertRevoke response size mismatch: expected "
                        << failed_keys.size() << ", got "
@@ -5538,8 +5694,11 @@ ErrorCode Client::PrepareStorageBackend(const std::string& storage_root_dir,
 
 void Client::PutToLocalFile(const std::string& key,
                             const std::vector<Slice>& slices,
-                            const DiskDescriptor& disk_descriptor) {
+                            const DiskDescriptor& disk_descriptor,
+                            std::optional<UUID> write_attempt) {
     if (!storage_backend_) return;
+    ObjectMeta write{key, std::nullopt};
+    if (write_attempt) write.write_attempt = *write_attempt;
 
     size_t total_size = 0;
     for (const auto& slice : slices) {
@@ -5570,7 +5729,10 @@ void Client::PutToLocalFile(const std::string& key,
                 pinned_buffer_pool_->Release(std::move(buf));
                 // Must revoke to avoid phantom replica in master
                 auto revoke_result =
-                    master_client_.PutRevoke(key, ReplicaType::DISK);
+                    write.write_attempt
+                        ? master_client_.RevokeWriteAttempt(write,
+                                                            ReplicaType::DISK)
+                        : master_client_.PutRevoke(key, ReplicaType::DISK);
                 if (!revoke_result) {
                     LOG(ERROR)
                         << "Failed to revoke put operation for key: " << key;
@@ -5586,7 +5748,7 @@ void Client::PutToLocalFile(const std::string& key,
 
     // Async StoreObject + PutEnd (unchanged from original)
     write_thread_pool_.enqueue([this, backend = storage_backend_, key,
-                                value = std::move(value), path] {
+                                value = std::move(value), path, write] {
         ReplicaType replica_type = ReplicaType::DISK;
         // Store the object
         auto store_result = backend->StoreObject(
@@ -5619,7 +5781,10 @@ void Client::PutToLocalFile(const std::string& key,
         if (!store_result) {
             // If storage failed, revoke the put operation
             LOG(ERROR) << "Failed to store object for key: " << key;
-            auto revoke_result = master_client_.PutRevoke(key, replica_type);
+            auto revoke_result =
+                write.write_attempt
+                    ? master_client_.RevokeWriteAttempt(write, replica_type)
+                    : master_client_.PutRevoke(key, replica_type);
             if (!revoke_result) {
                 LOG(ERROR) << "Failed to revoke put operation for key: " << key;
             }
@@ -5627,8 +5792,7 @@ void Client::PutToLocalFile(const std::string& key,
         }
 
         // If storage succeeded, end the put operation
-        auto end_result =
-            master_client_.PutEnd(ObjectMeta{key, std::nullopt}, replica_type);
+        auto end_result = master_client_.PutEnd(write, replica_type);
         if (!end_result) {
             LOG(ERROR) << "Failed to end put operation for key: " << key;
         }

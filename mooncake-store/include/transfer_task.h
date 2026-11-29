@@ -260,10 +260,13 @@ class TransferEngineOperationState : public OperationState {
           batch_id_(batch_id),
           batch_size_(batch_size),
           start_ts_(getCurrentTimeInMilli()),
+          owned_batch_(buffer != nullptr),
           buffer_(std::move(buffer)),
           deadline_(deadline) {}
 
     ~TransferEngineOperationState();
+
+    void releaseOwnedBatch();
 
     bool is_completed() override;
 
@@ -288,6 +291,7 @@ class TransferEngineOperationState : public OperationState {
     BatchID batch_id_;
     size_t batch_size_;
     const int64_t start_ts_;
+    const bool owned_batch_;
     std::shared_ptr<StoreTransferBuffer> buffer_;
     std::chrono::steady_clock::time_point deadline_;
 };
@@ -690,6 +694,7 @@ class TransferSubmitter {
         TransferIntent intent = TransferIntent::kUnspecified);
 
     [[nodiscard]] bool usesOwnedStoreTransfers() const;
+    static size_t storeStagingCapacityBytes();
     [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
 
     /**

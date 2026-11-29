@@ -766,6 +766,34 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutEnd(
     return results;
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchRevokeWriteAttempts(
+    const UUID& client_id, const std::vector<ObjectMeta>& writes,
+    ReplicaType replica_type, const std::string& tenant_id) {
+    if (!IsServing()) {
+        return std::vector<tl::expected<void, ErrorCode>>(writes.size(),
+                                                          kUnavailable);
+    }
+    return WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        writes.size(), [&](const TenantId& resolved_tenant_id) {
+            std::vector<tl::expected<void, ErrorCode>> results;
+            results.reserve(writes.size());
+            for (const auto& write : writes) {
+                if (!write.write_attempt) {
+                    results.emplace_back(
+                        tl::make_unexpected(ErrorCode::INVALID_WRITE));
+                    continue;
+                }
+                results.emplace_back(master_service_.PutRevoke(
+                    client_id, write.key, resolved_tenant_id, replica_type,
+                    *write.write_attempt));
+            }
+            return results;
+        });
+}
+
 std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutRevoke(
     const UUID& client_id, const std::vector<std::string>& keys,
     ReplicaType replica_type, const std::string& tenant_id) {
@@ -2431,6 +2459,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::PutRevoke, &WrappedMasterService::BatchPutStart,
         &WrappedMasterService::BatchPutEnd,
         &WrappedMasterService::BatchPutRevoke,
+        &WrappedMasterService::BatchRevokeWriteAttempts,
         &WrappedMasterService::UpsertStart, &WrappedMasterService::UpsertEnd,
         &WrappedMasterService::UpsertRevoke,
         &WrappedMasterService::BatchUpsertStart,

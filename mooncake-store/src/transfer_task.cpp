@@ -870,7 +870,15 @@ class StoreTransferBuffer {
     std::vector<MemcpyOperation> reads_;
 };
 
+void TransferEngineOperationState::releaseOwnedBatch() {
+    if (!buffer_) return;
+    engine_.freeBatchID(batch_id_);
+    batch_id_ = INVALID_BATCH_ID;
+    buffer_.reset();
+}
+
 TransferEngineOperationState::~TransferEngineOperationState() {
+    if (batch_id_ == INVALID_BATCH_ID) return;
 #ifdef USE_TENT
     if (tent_engine_)
         tent_engine_->freeBatch(batch_id_);
@@ -1019,11 +1027,12 @@ void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
 
     VLOG(1) << "Setting transfer result for batch " << batch_id_ << " to "
             << static_cast<int>(error_code);
+    releaseOwnedBatch();
     result_.emplace(error_code);
 }
 
 void TransferEngineOperationState::wait_for_completion() {
-    if (buffer_) {
+    if (owned_batch_) {
         while (!is_completed())
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         return;
@@ -1842,6 +1851,12 @@ std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperations(
     return TransferFuture(state);
 }
 
+size_t TransferSubmitter::storeStagingCapacityBytes() {
+    return static_cast<size_t>(std::min(
+               2048, GetPositiveEnvOrDefault("MC_STORE_STAGING_MB", 256))) *
+           1024 * 1024;
+}
+
 bool TransferSubmitter::usesOwnedStoreTransfers() const {
     return !tent_engine_ &&
            (engine_.isTcpOnly() || engine_.getTransport("ascend"));
@@ -1875,11 +1890,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             if (!store_buffer_allocator_) {
                 // One registered pool per submitter both bounds quarantine
                 // and avoids repeated registration on the fast path.
-                const size_t capacity =
-                    static_cast<size_t>(std::min(
-                        2048,
-                        GetPositiveEnvOrDefault("MC_STORE_STAGING_MB", 256))) *
-                    1024 * 1024;
+                const size_t capacity = storeStagingCapacityBytes();
                 if (bytes > capacity) return std::nullopt;
                 std::shared_ptr<ClientBufferAllocator> allocator;
                 try {
@@ -1964,14 +1975,28 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             LOG(ERROR) << "Failed to allocate batch ID";
             return std::nullopt;
         }
+        std::shared_ptr<TransferEngineOperationState> state;
+        try {
+            // Establish the cleanup owner before any submission can dispatch.
+            state = std::make_shared<TransferEngineOperationState>(
+                engine_, batch_id, batch_size, buffer, deadline);
+        } catch (...) {
+            engine_.freeBatchID(batch_id);
+            throw;
+        }
         if (buffer) engine_.retainStoreBatchBuffer(batch_id, buffer);
-        s = engine_.submitTransfer(batch_id, requests);
+        try {
+            s = engine_.submitTransfer(batch_id, requests);
+        } catch (...) {
+            LOG(ERROR) << "Store transfer submission threw; retiring batch";
+            return std::nullopt;
+        }
         if (!s.ok()) {
             LOG(ERROR) << "Failed to submit all transfers, error code is "
                        << s.code();
-            engine_.freeBatchID(batch_id);
             return std::nullopt;
         }
+        return TransferFuture(state);
     }
 
     auto state = std::make_shared<TransferEngineOperationState>(

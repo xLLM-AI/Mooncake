@@ -118,6 +118,11 @@ struct RpcNameTraits<&WrappedMasterService::PutRevoke> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::BatchRevokeWriteAttempts> {
+    static constexpr const char* value = "BatchRevokeWriteAttempts";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::BatchPutRevoke> {
     static constexpr const char* value = "BatchPutRevoke";
 };
@@ -891,6 +896,22 @@ tl::expected<void, ErrorCode> MasterClient::PutRevoke(
         client_id_, key, replica_type, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterClient::BatchRevokeWriteAttempts(const std::vector<ObjectMeta>& writes,
+                                       ReplicaType replica_type) {
+    return invoke_batch_rpc<&WrappedMasterService::BatchRevokeWriteAttempts,
+                            void>(writes.size(), client_id_, writes,
+                                  replica_type, tenant_id_.value());
+}
+
+tl::expected<void, ErrorCode> MasterClient::RevokeWriteAttempt(
+    ObjectMeta write, ReplicaType replica_type) {
+    const std::vector<ObjectMeta> writes{std::move(write)};
+    auto result = BatchRevokeWriteAttempts(writes, replica_type);
+    if (result.size() != 1) return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    return result.front();
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(

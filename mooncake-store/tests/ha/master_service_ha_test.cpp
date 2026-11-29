@@ -177,16 +177,18 @@ class FailingBatchHaKvBackend : public FakeBatchHaKvBackend {
 // Pause after local mutation but before the writer assigns a sequence number.
 // Reuse the production writer; only this deterministic scheduling boundary is
 // controlled by the test.
-class PausedSegmentMountWriter final : public OrderedOpLogWriter {
+class PausedSegmentCommitWriter final : public OrderedOpLogWriter {
    public:
-    PausedSegmentMountWriter(OrderedOpLogWriterConfig config,
-                             WriteBatchFn write_batch)
-        : OrderedOpLogWriter(std::move(config), std::move(write_batch)) {}
+    PausedSegmentCommitWriter(OrderedOpLogWriterConfig config,
+                              WriteBatchFn write_batch,
+                              OpType pause_on = OpType::SEGMENT_MOUNT)
+        : OrderedOpLogWriter(std::move(config), std::move(write_batch)),
+          pause_on_(pause_on) {}
 
     tl::expected<PendingHandle, ErrorCode> Commit(
         Reservation&& reservation, OpLogEntry entry,
         DurableCallback callback) override {
-        PauseMount(entry.op_type);
+        PauseCommit(entry.op_type);
         return OrderedOpLogWriter::Commit(
             std::move(reservation), std::move(entry), std::move(callback));
     }
@@ -194,32 +196,33 @@ class PausedSegmentMountWriter final : public OrderedOpLogWriter {
     tl::expected<std::vector<PendingHandle>, ErrorCode> CommitBatch(
         Reservation&& reservation, std::vector<OpLogEntry> entries,
         DurableCallback callback) override {
-        if (!entries.empty()) PauseMount(entries.front().op_type);
+        if (!entries.empty()) PauseCommit(entries.front().op_type);
         return OrderedOpLogWriter::CommitBatch(
             std::move(reservation), std::move(entries), std::move(callback));
     }
 
-    bool WaitForMount() {
+    bool WaitForCommit() {
         std::unique_lock<std::mutex> lock(mutex_);
         return cv_.wait_for(lock, std::chrono::seconds(2),
                             [this] { return paused_; });
     }
 
-    void ResumeMount() {
+    void ResumeCommit() {
         std::lock_guard<std::mutex> lock(mutex_);
         released_ = true;
         cv_.notify_all();
     }
 
    private:
-    void PauseMount(OpType type) {
-        if (type != OpType::SEGMENT_MOUNT) return;
+    void PauseCommit(OpType type) {
+        if (type != pause_on_) return;
         std::unique_lock<std::mutex> lock(mutex_);
         paused_ = true;
         cv_.notify_all();
         cv_.wait(lock, [this] { return released_; });
     }
 
+    const OpType pause_on_;
     std::mutex mutex_;
     std::condition_variable cv_;
     bool paused_{false};
@@ -6171,11 +6174,11 @@ TEST_F(MasterServiceHATest, ConcurrentMountRetirementPreservesReplayOrder) {
         MasterServiceTestPeer(service).SetBatchOpLogWriterFactoryForTesting(
             [](OrderedOpLogWriterConfig writer_config,
                OrderedOpLogWriter::WriteBatchFn write_batch) {
-                return std::make_unique<PausedSegmentMountWriter>(
+                return std::make_unique<PausedSegmentCommitWriter>(
                     std::move(writer_config), std::move(write_batch));
             });
         ASSERT_EQ(ErrorCode::OK, SetBatchOpLogBackend(service, backend));
-        auto* writer = static_cast<PausedSegmentMountWriter*>(
+        auto* writer = static_cast<PausedSegmentCommitWriter*>(
             MasterServiceTestPeer::OrderedOplogWriter(service).get());
         const UUID client = generate_uuid();
         Segment owner = MakeSegment("concurrent-owner");
@@ -6185,9 +6188,9 @@ TEST_F(MasterServiceHATest, ConcurrentMountRetirementPreservesReplayOrder) {
             return remount ? service.ReMountSegment({owner}, client)
                            : service.MountSegment(owner, client);
         });
-        const bool paused = writer->WaitForMount();
+        const bool paused = writer->WaitForCommit();
         if (!paused) {
-            writer->ResumeMount();
+            writer->ResumeCommit();
             EXPECT_TRUE(mounting.get());
             FAIL() << "mount did not reach the pre-enqueue scheduling boundary";
         }
@@ -6200,7 +6203,7 @@ TEST_F(MasterServiceHATest, ConcurrentMountRetirementPreservesReplayOrder) {
         const auto before_mount_enqueue =
             unmounting.wait_for(std::chrono::milliseconds(200));
         // Always unblock the test producer before inspecting either future.
-        writer->ResumeMount();
+        writer->ResumeCommit();
         EXPECT_EQ(std::future_status::timeout, before_mount_enqueue);
         EXPECT_TRUE(mounting.get());
         ASSERT_TRUE(unmounting.get());
@@ -6224,6 +6227,59 @@ TEST_F(MasterServiceHATest, ConcurrentMountRetirementPreservesReplayOrder) {
         ASSERT_EQ(ErrorCode::OK, reader.PollOnce(10).error);
         EXPECT_FALSE(applier.GetSegmentRegistry().HasSegment(owner.te_endpoint))
             << "a retired endpoint must not be resurrected on standby";
+    }
+}
+
+TEST_F(MasterServiceHATest, SegmentMutationFencesTermAfterWriterStops) {
+    enum class Mutation { kMount, kRemount, kUnmount };
+    for (auto mutation :
+         {Mutation::kMount, Mutation::kRemount, Mutation::kUnmount}) {
+        SCOPED_TRACE(static_cast<int>(mutation));
+        const std::string cluster_id = "fenced_segment_commit";
+        auto backend = std::make_shared<FakeBatchHaKvBackend>();
+        MasterService service(BatchOpLogConfig(cluster_id));
+        const bool unmount = mutation == Mutation::kUnmount;
+        MasterServiceTestPeer(service).SetBatchOpLogWriterFactoryForTesting(
+            [unmount](OrderedOpLogWriterConfig writer_config,
+                      OrderedOpLogWriter::WriteBatchFn write_batch) {
+                return std::make_unique<PausedSegmentCommitWriter>(
+                    std::move(writer_config), std::move(write_batch),
+                    unmount ? OpType::SEGMENT_UNMOUNT : OpType::SEGMENT_MOUNT);
+            });
+        ASSERT_EQ(ErrorCode::OK, SetBatchOpLogBackend(service, backend));
+        auto* writer = static_cast<PausedSegmentCommitWriter*>(
+            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+        const UUID client = generate_uuid();
+        Segment owner = MakeSegment("rejected-segment");
+        owner.te_endpoint = owner.name;
+        OpLogBatchStorage storage(cluster_id, *backend);
+        if (unmount) {
+            ASSERT_TRUE(service.MountSegment(owner, client));
+            OpLogBatchRecord seed;
+            ReadBatchEventually(storage, 1, seed);
+        }
+        DurablePrefix before;
+        ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(before));
+        auto mutating = std::async(std::launch::async, [&] {
+            if (unmount) return service.UnmountSegment(owner.id, client);
+            if (mutation == Mutation::kRemount)
+                return service.ReMountSegment({owner}, client);
+            return service.MountSegment(owner, client);
+        });
+        if (!writer->WaitForCommit()) {
+            writer->ResumeCommit();
+            (void)mutating.get();
+            FAIL() << "segment mutation did not reach the pre-enqueue boundary";
+        }
+        writer->Stop();
+        writer->ResumeCommit();
+        ASSERT_FALSE(mutating.get());
+        EXPECT_EQ(service.GetRestoreLifecycleState(),
+                  MasterService::RestoreLifecycleState::kFailed);
+        DurablePrefix after;
+        ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(after));
+        EXPECT_EQ(after.last_seq, before.last_seq);
+        EXPECT_EQ(after.batch_id, before.batch_id);
     }
 }
 

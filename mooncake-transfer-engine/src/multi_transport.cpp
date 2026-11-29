@@ -152,19 +152,29 @@ MultiTransport::BatchID MultiTransport::allocateBatchID(
     auto* batch_desc = owner.get();
     batch_desc->cleanup_owner = owner;
     batch_desc->cancellation = std::move(cancellation);
-    {
+    try {
+        batch_desc->id = BatchID(batch_desc);
+        batch_desc->batch_size = batch_size;
+        batch_desc->task_list.reserve(batch_size);
+        batch_desc->context = nullptr;
         std::lock_guard<std::mutex> guard(deferred_cleanup_mutex_);
-        batch_owners_.emplace(BatchID(batch_desc), owner);
-    }
-    batch_desc->id = BatchID(batch_desc);
-    batch_desc->batch_size = batch_size;
-    batch_desc->task_list.reserve(batch_size);
-    batch_desc->context = NULL;
 #ifdef CONFIG_USE_BATCH_DESC_SET
-    batch_desc_lock_.lock();
-    batch_desc_set_[batch_desc->id] = owner;
-    batch_desc_lock_.unlock();
+        std::lock_guard guard_set(batch_desc_lock_);
+        batch_desc_set_.emplace(batch_desc->id, owner);
+        try {
+            batch_owners_.emplace(batch_desc->id, owner);
+        } catch (...) {
+            batch_desc_set_.erase(batch_desc->id);
+            throw;
+        }
+#else
+        batch_owners_.emplace(batch_desc->id, owner);
 #endif
+    } catch (...) {
+        // No submission exists yet. Reclaim the unpublished descriptor.
+        batch_desc->cleanup_expired.store(true, std::memory_order_release);
+        throw;
+    }
     return batch_desc->id;
 }
 
@@ -220,7 +230,6 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
     if (status.ok()) return status;
     // Cleanup-query failures do not abandon the batch. The reaper owns
     // retries and the configured expiry just as it does for BatchBusy.
-    deferred_cleanup_batches_.emplace(batch_id, before_delete);
     if (!deferred_cleanup_thread_.joinable()) {
         // Start the cleanup worker lazily after taking ownership of a busy
         // batch. BatchCleanupDeferred tells callers that in-flight transport
@@ -228,11 +237,15 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
         deferred_cleanup_thread_ =
             std::thread(&MultiTransport::deferredCleanupLoop, this);
     }
+    // Construct the result before publishing reaper ownership. In particular,
+    // a thread creation failure above cannot leave a silently queued batch.
+    Status deferred = Status::BatchCleanupDeferred(
+        "BatchID is invalid because cleanup has been deferred");
+    deferred_cleanup_batches_.emplace(batch_id, before_delete);
     deferred_cleanup_cv_.notify_one();
     LOG(WARNING) << "Batch " << batch_id
                  << " is still busy; cleanup has been deferred";
-    return Status::BatchCleanupDeferred(
-        "BatchID is invalid because cleanup has been deferred");
+    return deferred;
 }
 
 Status MultiTransport::tryFreeBatchID(
@@ -791,8 +804,14 @@ Status MultiTransport::getTransferStatus(BatchID batch_id, size_t task_id,
     // slice statuses (and therefore success/failed_slice_count)
     // would never be updated.
     if (task.transport_) {
-        auto ret =
-            task.transport_->getTransferStatus(batch_id, task_id, status);
+        Status ret;
+        try {
+            ret = task.transport_->getTransferStatus(batch_id, task_id, status);
+        } catch (...) {
+            // Observation failure must not unwind the deferred reaper or
+            // transfer ownership back to a caller with a stale handle.
+            return Status::Context("Transport status query threw");
+        }
         if (!ret.ok()) return ret;
 
         // Apply timeout check on top of the transport result.

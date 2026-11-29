@@ -144,6 +144,10 @@ class WrappedMasterService {
         ReplicaType replica_type = ReplicaType::ALL,
         const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<void, ErrorCode>> BatchRevokeWriteAttempts(
+        const UUID& client_id, const std::vector<ObjectMeta>& writes,
+        ReplicaType replica_type, const std::string& tenant_id);
+
     std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const UUID& client_id, const std::vector<std::string>& keys,
         ReplicaType replica_type = ReplicaType::ALL,
@@ -461,7 +465,9 @@ class WrappedMasterService {
     void SetServing(bool on);
     bool IsServing() const {
         return serving_state_.load(std::memory_order_acquire) !=
-               StoreServingState::REBUILDING;
+                   StoreServingState::REBUILDING &&
+               master_service_.GetRestoreLifecycleState() !=
+                   MasterService::RestoreLifecycleState::kFailed;
     }
     StoreServingState GetServingState() const {
         return serving_state_.load(std::memory_order_acquire);

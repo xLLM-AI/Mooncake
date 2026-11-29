@@ -140,6 +140,9 @@ struct ReplicateConfig {
     // Per-key opaque residency affinity metadata.
     struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
 
+    // Opt in only when the client will fence all End/Revoke messages.
+    struct_pack::compatible<bool, 6> fence_write_attempt;
+
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&
                (!residency_affinity_ids ||
@@ -768,7 +771,8 @@ class Replica {
                      LocalDiskDescriptor, DistributedFSDescriptor>
             descriptor_variant;
         ReplicaStatus status;
-        YLT_REFL(Descriptor, id, descriptor_variant, status);
+        struct_pack::compatible<UUID, 6> write_attempt;
+        YLT_REFL(Descriptor, id, descriptor_variant, status, write_attempt);
 
         // Helper functions
         bool is_memory_replica() noexcept {

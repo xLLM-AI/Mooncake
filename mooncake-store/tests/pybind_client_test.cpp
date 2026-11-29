@@ -1708,6 +1708,43 @@ TEST_F(RealClientTest, TestBatchMultiBuffersGroupedByTarget) {
     ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
 }
 
+TEST_F(RealClientTest, TestOwnedGroupedGetFitsEachChunk) {
+    ScopedEnvVar classic("MC_USE_TENT", "0");
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", "1");
+    ScopedEnvVar no_memcpy("MC_STORE_MEMCPY", "0");
+    ScopedEnvVar staging_mb("MC_STORE_STAGING_MB", "1");
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    master_address_ = master_.master_address();
+    ASSERT_EQ(py_client_->setup_real("localhost:17825", "P2PHANDSHAKE",
+                                     16 * 1024 * 1024, 16 * 1024 * 1024, "tcp",
+                                     "", master_address_),
+              0);
+
+    constexpr size_t kBytes = 768 * 1024;
+    std::string first(kBytes, 'f'), second(kBytes, 's'), dest(2 * kBytes, '0');
+    ASSERT_EQ(py_client_->register_buffer(first.data(), first.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(second.data(), second.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dest.data(), dest.size()), 0);
+    // Both keys have exactly the same target; either alone fits the pool.
+    const std::vector<std::string> keys{"owned-chunk-first",
+                                        "owned-chunk-second"};
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto put = py_client_->batch_put_from_multi_buffers(
+            {keys[i]}, {{i == 0 ? first.data() : second.data()}}, {{kBytes}},
+            ReplicateConfig{});
+        ASSERT_EQ(put, std::vector<int>({0}));
+    }
+    const auto result = py_client_->batch_get_into_multi_buffers(
+        keys, {{dest.data()}, {dest.data() + kBytes}}, {{kBytes}, {kBytes}},
+        true);
+    ASSERT_EQ(result, std::vector<int>(2, static_cast<int>(kBytes)));
+    EXPECT_EQ(dest.substr(0, kBytes), first);
+    EXPECT_EQ(dest.substr(kBytes), second);
+    ASSERT_EQ(py_client_->unregister_buffer(dest.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(second.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(first.data()), 0);
+}
+
 TEST_F(RealClientTest, TestPutGetSessionRanges) {
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
         << "Failed to start in-proc master";

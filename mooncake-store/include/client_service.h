@@ -1082,7 +1082,8 @@ class Client {
 
     void PutToLocalFile(const std::string& object_key,
                         const std::vector<Slice>& slices,
-                        const DiskDescriptor& disk_descriptor);
+                        const DiskDescriptor& disk_descriptor,
+                        std::optional<UUID> write_attempt);
     /**
      * @brief Initialize local hot cache
      * @return ErrorCode::OK if disabled or initialized successfully;

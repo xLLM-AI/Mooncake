@@ -1619,7 +1619,13 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     if (reservation) {
         auto persisted = ordered_oplog_writer_->CommitBatch(
             std::move(*reservation), std::move(entries), nullptr);
-        if (!persisted) return tl::make_unexpected(persisted.error());
+        if (!persisted) {
+            // Remount has already rebound live addresses. A rejected log
+            // append cannot be rolled back safely while leases are visible.
+            lifecycle_state_.store(RestoreLifecycleState::kFailed,
+                                   std::memory_order_release);
+            return tl::make_unexpected(persisted.error());
+        }
     }
     lifecycle_lock.unlock();
     NotifyPolicyCapacityChanged();
@@ -2324,11 +2330,21 @@ void MasterService::GrantWriteAdmission(Replica::Descriptor& descriptor) const {
     if (!descriptor.is_memory_replica()) return;
     // A lost revoke must also be safe: stop admitting before the processing
     // replica can be replaced, and reserve a tail before stale-write release.
-    const auto budget =
-        std::max(std::chrono::seconds::zero(),
-                 std::min({kStoreTransferWait, put_start_discard_timeout_sec_,
-                           put_start_release_timeout_sec_ -
-                               kStoreTransferFailureLease}));
+    // For legacy short release configurations retain at least the same
+    // duration for uncertainty as for admission. Use milliseconds so a
+    // one-second release interval still has a positive admission window.
+    using Ms = std::chrono::milliseconds;
+    const auto release =
+        std::chrono::duration_cast<Ms>(put_start_release_timeout_sec_);
+    const auto tail =
+        std::min(release / 2,
+                 std::chrono::duration_cast<Ms>(kStoreTransferFailureLease));
+    const auto budget = std::max(
+        Ms::zero(),
+        std::min(
+            {std::chrono::duration_cast<Ms>(kStoreTransferWait),
+             std::chrono::duration_cast<Ms>(put_start_discard_timeout_sec_),
+             release - tail}));
     descriptor.get_memory_descriptor().write_admission_ttl_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(budget).count();
 }
@@ -5283,6 +5299,7 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
         std::chrono::milliseconds(default_kv_lease_ttl_) +
         (reserve_tail ? kStoreTransferFailureLease : std::chrono::seconds(0));
     metadata.GrantReadLease(ttl);
+    if (reserve_tail) metadata.GrantProtectedReadLease(ttl);
 
     // Promotion-on-hit eligibility: only when no MEMORY replica is
     // present but at least one LOCAL_DISK replica is. Decided here while
@@ -5640,12 +5657,17 @@ auto MasterService::InsertMetadata(
     std::unordered_set<ReplicaID> eligible_replica_ids;
     replica_list.reserve(replicas.size());
     eligible_replica_ids.reserve(replicas.size());
+    std::optional<UUID> write_attempt;
+    if (config.fence_write_attempt.value_or(false)) {
+        write_attempt = generate_uuid();
+    }
     int i = 0;
     VLOG(1) << "PutStart, create replicas: client_id=" << client_id
             << ", key=" << key << ", value_length=" << value_length;
     for (const auto& replica : replicas) {
         auto desc = replica.get_descriptor();
         GrantWriteAdmission(desc);
+        if (write_attempt) desc.write_attempt = *write_attempt;
         replica_list.emplace_back(desc);
         eligible_replica_ids.insert(replica.id());
 
@@ -5674,6 +5696,7 @@ auto MasterService::InsertMetadata(
                      config.with_hard_pin, config.data_type, group_id,
                      tenant_id, key, residency_affinity_id);
     auto& metadata = accessor.Get();
+    metadata.write_attempt = write_attempt;
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
                                 std::move(eligible_replica_ids));
@@ -5981,6 +6004,12 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
     }
 
+    if (metadata.write_attempt !=
+        (object_meta.write_attempt ? std::optional(*object_meta.write_attempt)
+                                   : std::nullopt)) {
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
+
     auto is_target_replica = [replica_type](const Replica& replica) {
         if (replica_type == ReplicaType::ALL) {
             return (replica.is_memory_replica() &&
@@ -6278,7 +6307,8 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
 
 auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
                               const TenantId& tenant_id,
-                              ReplicaType replica_type)
+                              ReplicaType replica_type,
+                              std::optional<UUID> write_attempt)
     -> tl::expected<void, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
@@ -6294,6 +6324,10 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         LOG(ERROR) << "Illegal client " << client_id << " to PutRevoke key "
                    << key << ", was PutStart-ed by " << metadata.client_id;
         return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
+    }
+
+    if (metadata.write_attempt != write_attempt) {
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
 
     if (!accessor.InProcessing()) {
@@ -6699,7 +6733,12 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     metadata.HasReplica(&Replica::fn_is_dfs_replica);
                 if (metadata.TotalLength() == slice_length && !has_read_lease &&
                     !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
+                    std::optional<UUID> write_attempt;
+                    if (config.fence_write_attempt.value_or(false)) {
+                        write_attempt = generate_uuid();
+                    }
                     metadata.client_id = client_id;
+                    metadata.write_attempt = write_attempt;
                     metadata.put_start_time = now;
 
                     const auto previous_kv_media = KvMediaSnapshot(metadata);
@@ -6747,6 +6786,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         auto& descriptor =
                             replica_list.emplace_back(replica.get_descriptor());
                         GrantWriteAdmission(descriptor);
+                        if (write_attempt)
+                            descriptor.write_attempt = *write_attempt;
                     }
 
                     VLOG(1) << "key=" << key
@@ -6800,15 +6841,11 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         std::move(allocation_result.value()));
                 }
 
-                // A query granted before this write lock can retain its
-                // descriptor for a full read TTL. Keep the old allocation for
-                // at least that long as well as the writer grace period.
+                // Carry the actual grant through copy-on-write replacement.
                 const auto release_at =
-                    std::chrono::system_clock::now() +
-                    std::max(
-                        std::chrono::milliseconds(default_kv_lease_ttl_),
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            put_start_release_timeout_sec_));
+                    std::max(metadata.EvictionDeadline(),
+                             std::chrono::system_clock::now() +
+                                 put_start_release_timeout_sec_);
                 // What the old object charges stays on the key until the
                 // replacement's write settles.
                 accessor.BeforeReplace();
@@ -7965,7 +8002,8 @@ tl::expected<void, ErrorCode> MasterService::MarkRemovedAndPersist(
 tl::expected<void, ErrorCode> MasterService::CheckRemovable(
     const ObjectMetadata& metadata, const route::ObjectState& state, bool force,
     std::chrono::system_clock::time_point now) {
-    if (!force && !metadata.IsLeaseExpired(now)) {
+    if (metadata.HasProtectedReaders(now) ||
+        (!force && !metadata.IsLeaseExpired(now))) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
     }
     /**
@@ -12528,6 +12566,10 @@ tl::expected<void, ErrorCode> MasterService::PersistSegmentOpForHA(
         std::move(reservation), entry.op_type, entry.tenant_id,
         entry.object_key, entry.payload, std::move(callback));
     if (!result) {
+        // Mount/unmount has already mutated the segment allocator. Do not
+        // continue serving a term whose local state was not enqueued.
+        lifecycle_state_.store(RestoreLifecycleState::kFailed,
+                               std::memory_order_release);
         LOG(WARNING) << why << ": segment OpLog queue failed for key="
                      << entry.object_key
                      << ", type=" << static_cast<int>(entry.op_type)

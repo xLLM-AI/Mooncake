@@ -316,6 +316,12 @@ class MasterClient {
      * @param keys Vector of object keys
      * @return ErrorCode indicating success/failure
      */
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchRevokeWriteAttempts(const std::vector<ObjectMeta>& writes,
+                             ReplicaType replica_type);
+    [[nodiscard]] tl::expected<void, ErrorCode> RevokeWriteAttempt(
+        ObjectMeta write, ReplicaType replica_type);
+
     [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const std::vector<std::string>& keys,
         ReplicaType replica_type = ReplicaType::ALL);
