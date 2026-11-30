@@ -3336,11 +3336,29 @@ class PutOperation {
         return config;
     }
 
-    void RecordAllocatedReplicas() {
+    bool AcceptAllocation(std::vector<Replica::Descriptor> allocation,
+                          const ReplicateConfig& config) {
+        if (config.fence_write_attempt.value_or(false) &&
+            !HasWriteAttempt(allocation)) {
+            replicas.clear();  // Do not finalize an unfenced write.
+            SetTerminalError(ErrorCode::INVALID_WRITE,
+                             PutOperationState::MASTER_FAILED,
+                             "Master did not grant a protected write attempt");
+            return false;
+        }
+        replicas = std::move(allocation);
         transfer_summary = ReplicaTransferSummary{};
         for (const auto& replica : replicas) {
             transfer_summary.RecordAllocatedReplica(replica);
         }
+        if (!HasExpectedReplicaAllocation(config, transfer_summary)) {
+            SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
+                             PutOperationState::MASTER_FAILED,
+                             "Allocated replicas do not satisfy "
+                             "requested replica policy");
+            return false;
+        }
+        return true;
     }
 
     bool IsResolved() const { return state != PutOperationState::PENDING; }
@@ -3349,6 +3367,21 @@ class PutOperation {
         return state == PutOperationState::SUCCESS && result.has_value();
     }
 };
+
+namespace {
+
+std::vector<ObjectMeta> MakeBatchRevokeMetas(
+    const std::vector<PutOperation>& ops, const std::vector<size_t>& indices) {
+    std::vector<ObjectMeta> writes;
+    writes.reserve(indices.size());
+    for (const auto index : indices) {
+        const auto& op = ops[index];
+        writes.emplace_back(MakeWriteMeta(op.key, std::nullopt, op.replicas));
+    }
+    return writes;
+}
+
+}  // namespace
 
 std::vector<PutOperation> Client::CreatePutOperations(
     const std::vector<ObjectKey>& keys,
@@ -3487,22 +3520,7 @@ void Client::healDanglingLocalDiskBatchStarts(
             }
             continue;
         }
-        op.replicas = std::move(retry_responses[r].value());
-        if (config.fence_write_attempt.value_or(false) &&
-            !HasWriteAttempt(op.replicas)) {
-            op.replicas.clear();  // Do not finalize an unfenced write.
-            op.SetTerminalError(
-                ErrorCode::INVALID_WRITE, PutOperationState::MASTER_FAILED,
-                "Master did not grant a protected write attempt");
-            continue;
-        }
-        op.RecordAllocatedReplicas();
-        if (!HasExpectedReplicaAllocation(config, op.transfer_summary)) {
-            op.SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
-                                PutOperationState::MASTER_FAILED,
-                                "Allocated replicas do not satisfy "
-                                "requested replica policy");
-        }
+        op.AcceptAllocation(std::move(retry_responses[r].value()), config);
     }
 }
 
@@ -3596,26 +3614,8 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
             op.SetTerminalError(start_responses[i].error(),
                                 PutOperationState::MASTER_FAILED,
                                 "Master failed to start put operation");
-        } else {
-            op.replicas = std::move(start_responses[i].value());
-            if (config.fence_write_attempt.value_or(false) &&
-                !HasWriteAttempt(op.replicas)) {
-                op.replicas.clear();  // Do not finalize an unfenced write.
-                op.SetTerminalError(
-                    ErrorCode::INVALID_WRITE, PutOperationState::MASTER_FAILED,
-                    "Master did not grant a protected write attempt");
-                continue;
-            }
-            op.RecordAllocatedReplicas();
-            if (!HasExpectedReplicaAllocation(config, op.transfer_summary)) {
-                op.SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
-                                    PutOperationState::MASTER_FAILED,
-                                    "Allocated replicas do not satisfy "
-                                    "requested replica policy");
-                continue;
-            }
-            // Operation continues to next stage - result remains INTERNAL_ERROR
-            // until fully successful
+        } else if (op.AcceptAllocation(std::move(start_responses[i].value()),
+                                       config)) {
             VLOG(1) << "Successfully started put for key " << op.key << " with "
                     << op.replicas.size() << " replicas";
         }
@@ -3709,24 +3709,8 @@ void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
             op.SetTerminalError(start_responses[i].error(),
                                 PutOperationState::MASTER_FAILED,
                                 "Master failed to start upsert operation");
-        } else {
-            op.replicas = std::move(start_responses[i].value());
-            if (config.fence_write_attempt.value_or(false) &&
-                !HasWriteAttempt(op.replicas)) {
-                op.replicas.clear();  // Do not finalize an unfenced write.
-                op.SetTerminalError(
-                    ErrorCode::INVALID_WRITE, PutOperationState::MASTER_FAILED,
-                    "Master did not grant a protected write attempt");
-                continue;
-            }
-            op.RecordAllocatedReplicas();
-            if (!HasExpectedReplicaAllocation(config, op.transfer_summary)) {
-                op.SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
-                                    PutOperationState::MASTER_FAILED,
-                                    "Allocated replicas do not satisfy "
-                                    "requested replica policy");
-                continue;
-            }
+        } else if (op.AcceptAllocation(std::move(start_responses[i].value()),
+                                       config)) {
             VLOG(1) << "Successfully started upsert for key " << op.key
                     << " with " << op.replicas.size() << " replicas";
         }
@@ -4261,15 +4245,8 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         }
         std::vector<tl::expected<void, ErrorCode>> responses;
         if (UsesOwnedStoreTransfers()) {
-            std::vector<ObjectMeta> writes;
-            writes.reserve(group.indices.size());
-            for (const auto index : group.indices) {
-                const auto& op = ops[index];
-                writes.emplace_back(
-                    MakeWriteMeta(op.key, std::nullopt, op.replicas));
-            }
-            responses =
-                master_client_.BatchRevokeWriteAttempts(writes, replica_type);
+            responses = master_client_.BatchRevokeWriteAttempts(
+                MakeBatchRevokeMetas(ops, group.indices), replica_type);
         } else {
             responses = master_client_.BatchPutRevoke(group.keys, replica_type);
         }
@@ -4435,15 +4412,8 @@ void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
     if (!failed_keys.empty()) {
         std::vector<tl::expected<void, ErrorCode>> revoke_responses;
         if (UsesOwnedStoreTransfers()) {
-            std::vector<ObjectMeta> writes;
-            writes.reserve(failed_indices.size());
-            for (const auto index : failed_indices) {
-                const auto& op = ops[index];
-                writes.emplace_back(
-                    MakeWriteMeta(op.key, std::nullopt, op.replicas));
-            }
             revoke_responses = master_client_.BatchRevokeWriteAttempts(
-                writes, ReplicaType::ALL);
+                MakeBatchRevokeMetas(ops, failed_indices), ReplicaType::ALL);
         } else {
             revoke_responses = master_client_.BatchUpsertRevoke(failed_keys);
         }
