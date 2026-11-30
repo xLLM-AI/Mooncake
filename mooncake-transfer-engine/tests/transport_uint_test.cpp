@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -776,6 +777,36 @@ class PartialFailureSubmissionTransport : public BatchResultTransport {
 
    private:
     bool extra_slice_ = false;
+};
+
+class ThrowAfterFirstDispatchTransport : public BatchResultTransport {
+   public:
+    bool supportsBatchCompletionCounter() const override { return true; }
+
+    Status submitTransferTask(
+        const std::vector<TransferTask*>& tasks) override {
+        auto* first = tasks.at(0);
+        slice_ = new Slice{};
+        slice_->task = first;
+        slice_->length = first->request->length;
+        first->slice_list.push_back(slice_);
+        first->slice_count = 1;
+        throw std::runtime_error("injected exception after one dispatch");
+    }
+
+    Status getTransferStatus(BatchID batch, size_t index,
+                             TransferStatus& status) override {
+        const auto& task = toBatchDesc(batch).task_list.at(index);
+        status.s = __atomic_load_n(&task.completion_published, __ATOMIC_ACQUIRE)
+                       ? TransferStatusEnum::COMPLETED
+                       : TransferStatusEnum::WAITING;
+        return Status::OK();
+    }
+
+    void publishCompletion() { std::exchange(slice_, nullptr)->markSuccess(); }
+
+   private:
+    Slice* slice_ = nullptr;
 };
 
 class TerminalFailureTransport : public BatchResultTransport {
@@ -1891,6 +1922,51 @@ TEST_F(TransportTest, ScatterSubmitFailurePreservesCompletedFragments) {
     EXPECT_EQ(transport->request_counts, (std::vector<size_t>{2}));
     transport->addExtraSlice();
     EXPECT_EQ(run(), (std::vector<bool>{false, false}));
+}
+
+TEST_F(TransportTest, ThrowAfterFirstDispatchRetainsStagingUntilCompletion) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "0");
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+    auto transport = std::make_shared<ThrowAfterFirstDispatchTransport>();
+    auto& impl = TransferEngineImplTestPeer::implementation(engine);
+    TransferEngineImplTestPeer::replaceTransports(
+        impl, {{"throw-after-dispatch", transport}});
+    constexpr SegmentID kSegmentId = 12;
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    desc->name = "partial-submit-peer";
+    desc->protocol = "throw-after-dispatch";
+    ASSERT_EQ(impl.getMetadata()->addLocalSegment(kSegmentId, desc->name,
+                                                  std::move(desc)),
+              0);
+
+    auto staging = std::make_shared<std::array<char, 2>>();
+    std::weak_ptr<std::array<char, 2>> alive = staging;
+    const auto batch = engine.allocateBatchID(2);
+    ASSERT_NE(batch, INVALID_BATCH_ID);
+    engine.retainStoreBatchBuffer(batch, staging);
+    TransferRequest first{};
+    first.opcode = TransferRequest::WRITE;
+    first.source = staging->data();
+    first.target_id = kSegmentId;
+    first.length = 1;
+    TransferRequest second = first;
+    second.source = staging->data() + 1;
+    EXPECT_THROW(engine.submitTransfer(batch, {first, second}),
+                 std::runtime_error);
+    EXPECT_TRUE(engine.freeBatchID(batch).IsBatchCleanupDeferred());
+    staging.reset();
+    EXPECT_FALSE(alive.expired());
+    EXPECT_EQ(engine.getDeferredCleanupStats().pending_batches, 1u);
+
+    transport->publishCompletion();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!alive.expired() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(alive.expired());
+    EXPECT_EQ(engine.getDeferredCleanupStats().pending_batches, 0u);
 }
 
 TEST_F(TransportTest, RejectedPreflightBatchHasExplicitEmptyCompletion) {

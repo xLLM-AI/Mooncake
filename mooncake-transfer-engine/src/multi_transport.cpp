@@ -683,20 +683,29 @@ Status MultiTransport::submitTransfer(
         i += count;
     }
     if (task_sizes) batch_desc.batch_size = task_list.size();
-    Status overall_status = Status::OK();
-    for (auto& entry : submit_tasks) {
-        auto status = entry.first->submitTransferTask(entry.second);
-        for (auto* task : entry.second) {
+    const auto seal_tasks = [](const auto& tasks) {
+        for (auto* task : tasks) {
             if ((__atomic_load_n(&task->completion_state, __ATOMIC_RELAXED) &
                  Transport::Slice::kCompletionSealBit) == 0)
                 Transport::Slice::sealTaskSubmission(task);
         }
-        if (!status.ok()) {
-            batch_desc.counter_eligible = false;
-            // LOG(ERROR) << "Failed to submit transfer task to "
-            //            << entry.first->getName();
-            overall_status = status;
+    };
+    Status overall_status = Status::OK();
+    try {
+        for (auto& [transport, tasks] : submit_tasks) {
+            auto status = transport->submitTransferTask(tasks);
+            seal_tasks(tasks);
+            if (!status.ok()) {
+                batch_desc.counter_eligible = false;
+                overall_status = status;
+            }
         }
+    } catch (...) {
+        // Dispatch may already have installed slices and callbacks. Seal
+        // construction even on an exception so late completions can publish.
+        batch_desc.counter_eligible = false;
+        for (auto& entry : submit_tasks) seal_tasks(entry.second);
+        throw;
     }
     return overall_status;
 }
