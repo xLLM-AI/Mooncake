@@ -1978,6 +1978,8 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         std::shared_ptr<TransferEngineOperationState> state;
         try {
             // Establish the cleanup owner before any submission can dispatch.
+            if (buffer && before_store_state_for_test_)
+                before_store_state_for_test_(batch_id);
             state = std::make_shared<TransferEngineOperationState>(
                 engine_, batch_id, batch_size, buffer, deadline);
         } catch (...) {

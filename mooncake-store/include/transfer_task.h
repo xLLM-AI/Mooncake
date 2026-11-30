@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -710,6 +711,8 @@ class TransferSubmitter {
                                       const std::string& local_endpoint);
 
    private:
+    friend class TransferSubmitterTestPeer;
+    std::function<void(BatchID)> before_store_state_for_test_;
     TransferEngine& engine_;
     mooncake::tent::TransferEngine* tent_engine_ = nullptr;
     // Cached at construction: the local transport endpoint never changes for

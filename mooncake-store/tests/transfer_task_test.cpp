@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -23,6 +24,14 @@
 #endif
 
 namespace mooncake {
+
+class TransferSubmitterTestPeer {
+   public:
+    static void BeforeStoreState(TransferSubmitter& submitter,
+                                 std::function<void(BatchID)> fn) {
+        submitter.before_store_state_for_test_ = std::move(fn);
+    }
+};
 
 // Test fixture for TransferTask tests
 // TODO: Currently, this test does not cover TransferSubmitter and
@@ -537,6 +546,21 @@ TEST_F(TransferTaskTest, OwnedStoreGetAndPutRespectAdmissionDeadline) {
     EXPECT_EQ(get->get(), ErrorCode::OK);
     EXPECT_EQ(local, remote);
     std::fill(local.begin(), local.end(), 'w');
+    // Inject bad_alloc after allocation and before submit. A batch with no
+    // tasks must be released immediately, without touching the remote bytes.
+    std::weak_ptr<Transport::BatchDesc> failed_batch;
+    TransferSubmitterTestPeer::BeforeStoreState(submitter, [&](BatchID batch) {
+        failed_batch = Transport::toBatchDesc(batch).cleanup_owner;
+        EXPECT_FALSE(failed_batch.expired());
+        throw std::bad_alloc();
+    });
+    EXPECT_THROW(submitter.submit(replica, slices, TransferRequest::WRITE),
+                 std::bad_alloc);
+    TransferSubmitterTestPeer::BeforeStoreState(submitter, {});
+    EXPECT_TRUE(failed_batch.expired());
+    EXPECT_EQ(client.getDeferredCleanupStats().pending_batches, 0u);
+    EXPECT_EQ(remote, std::vector<char>(128, 'r'));
+
     auto put = submitter.submit(replica, slices, TransferRequest::WRITE);
     ASSERT_TRUE(put.has_value());
     std::fill(local.begin(), local.end(), 'x');
