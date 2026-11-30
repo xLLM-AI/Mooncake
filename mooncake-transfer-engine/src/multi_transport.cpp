@@ -255,6 +255,8 @@ Status MultiTransport::tryFreeBatchID(
     bool busy = false;
     for (size_t task_id = 0; task_id < batch_desc.task_list.size(); ++task_id) {
         auto& task = batch_desc.task_list[task_id];
+        const bool needs_retirement_query =
+            task.transport_ && task.transport_->requiresBufferRetirementQuery();
         bool has_query_state = false;
         if (cleanup_entry) {
             auto state = cleanup_entry->task_query_states.find(task_id);
@@ -267,7 +269,7 @@ Status MultiTransport::tryFreeBatchID(
                 // do not assume their failure publication ends I/O access.
                 if (__atomic_load_n(&task.completion_published,
                                     __ATOMIC_ACQUIRE) &&
-                    task.transport_ &&
+                    !needs_retirement_query && task.transport_ &&
                     task.transport_->supportsBatchCompletionCounter()) {
                     __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
                     cleanup_entry->task_query_states.erase(state);
@@ -312,9 +314,9 @@ Status MultiTransport::tryFreeBatchID(
             }
             continue;
         }
-        if (!has_query_state &&
-            (__atomic_load_n(&task.is_finished, __ATOMIC_ACQUIRE) ||
-             __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE) == 0)) {
+        if (__atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE) == 0 ||
+            (!needs_retirement_query && !has_query_state &&
+             __atomic_load_n(&task.is_finished, __ATOMIC_ACQUIRE))) {
             __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
             if (metricsEnabled()) {
                 recordFinishedTask(task);
@@ -338,7 +340,7 @@ Status MultiTransport::tryFreeBatchID(
             state.last_error = queried;
             state.completion_only =
                 (queried.IsInvalidArgument() || queried.IsNotImplemented()) &&
-                task.transport_ &&
+                !needs_retirement_query && task.transport_ &&
                 task.transport_->supportsBatchCompletionCounter();
             state.next_poll =
                 std::chrono::steady_clock::now() + state.retry_delay;

@@ -375,12 +375,11 @@ Status AscendDirectTransport::getTransferStatus(BatchID batch_id,
                         });
         if (unsafe) {
             status.s = TransferStatusEnum::TIMEOUT;
-        } else if (failed_slice_count) {
-            status.s = TransferStatusEnum::FAILED;
         } else {
-            status.s = TransferStatusEnum::COMPLETED;
+            status.s = failed_slice_count ? TransferStatusEnum::FAILED
+                                          : TransferStatusEnum::COMPLETED;
+            __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
         }
-        __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
     } else {
         status.s = TransferStatusEnum::WAITING;
     }

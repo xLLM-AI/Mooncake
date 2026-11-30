@@ -708,6 +708,11 @@ class Transport {
     // finished constructing its slices.
     virtual bool supportsBatchCompletionCounter() const { return false; }
 
+    // Some backends can report a software terminal result without retiring
+    // buffer access. Their cleanup must not trust is_finished or a completion
+    // counter alone; only the backend's retired status authorizes fast free.
+    virtual bool requiresBufferRetirementQuery() const { return false; }
+
     static std::shared_ptr<void> retainSlices(
         const std::vector<Slice *> &slices) {
         auto owners = std::make_shared<std::vector<std::shared_ptr<Slice>>>();

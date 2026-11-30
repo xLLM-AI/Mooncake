@@ -89,11 +89,16 @@ class ControlledTransport final : public Transport {
     // A poll-driven backend publishes its completion only when queried.
     std::atomic<bool> complete_on_query{false};
     bool publish_finished = true;
-    bool report_unconfirmed_terminal = false;
+    std::atomic<bool> report_unconfirmed_terminal{false};
+    bool require_retirement_query = false;
     bool counter_completion = true;
 
     bool supportsBatchCompletionCounter() const override {
         return counter_completion;
+    }
+
+    bool requiresBufferRetirementQuery() const override {
+        return require_retirement_query;
     }
 
     Status submitTransfer(BatchID,
@@ -217,6 +222,30 @@ void expect_reclaimed(MultiTransport& transport, const Batch& batch,
     EXPECT_EQ(counts.deleted.load(), 1);
     EXPECT_EQ(counts.slices.load(), batch.slices.size());
     EXPECT_TRUE(counts.hook_before_slice.load());
+}
+
+TEST(DeferredBatchCleanupTest, TrueFinishedFlagCannotHideUnretiredTimeout) {
+    ControlledTransport backend;
+    backend.require_retirement_query = true;
+    backend.counter_completion = false;
+    backend.report_unconfirmed_terminal = true;
+    CleanupCounts counts;
+    std::string name = "borrowed-buffer-timeout";
+    MultiTransport transport(nullptr, name);
+    const auto batch = make_batch(transport, backend, counts);
+    batch.slices[0]->markFailed();
+    Transport::TransferStatus observed{};
+    ASSERT_TRUE(transport.getBatchTransferStatus(batch.id, observed).ok());
+    EXPECT_EQ(observed.s, Transport::TransferStatusEnum::TIMEOUT);
+    ASSERT_TRUE(__atomic_load_n(&batch.desc->task_list[0].is_finished,
+                                __ATOMIC_ACQUIRE));
+    ASSERT_TRUE(Peer::free(transport, batch.id, [&] {
+                    counts.deleted.fetch_add(1);
+                }).IsBatchCleanupDeferred());
+    EXPECT_EQ(counts.deleted.load(), 0);
+    // Simulate the backend providing genuine later retirement evidence.
+    backend.report_unconfirmed_terminal = false;
+    expect_reclaimed(transport, batch, counts);
 }
 
 TEST(DeferredBatchCleanupTest, ThrowingQueryDoesNotLoseCleanupOwnership) {
