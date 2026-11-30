@@ -477,6 +477,54 @@ FinalizeDecision DetermineFinalizeDecision(
     return slice_size;
 }
 
+namespace {
+
+// Share byte budgeting and staging lifetime between grouped GET and PUT.
+// Keep the non-staged fast path asynchronous and submit those groups intact.
+template <typename Group, typename Deadline, typename Consume>
+void SubmitStoreGroup(TransferSubmitter& submitter, Group& group,
+                      TransferRequest::OpCode opcode, TransferIntent intent,
+                      std::optional<size_t> capacity, Deadline deadline_for,
+                      Consume consume) {
+    if (!capacity) {
+        consume(0, group.replicas.size(),
+                submitter.submit_batch(group.replicas, group.slices, opcode,
+                                       intent, group.deadline),
+                ErrorCode::TRANSFER_FAIL);
+        return;
+    }
+    for (size_t begin = 0; begin < group.replicas.size();) {
+        if (CalculateSliceSize(group.slices[begin]) > *capacity) {
+            consume(begin, begin + 1, std::nullopt, ErrorCode::BUFFER_OVERFLOW);
+            ++begin;
+            continue;
+        }
+        size_t end = begin;
+        size_t available = *capacity;
+        auto deadline = std::chrono::steady_clock::time_point::max();
+        std::vector<Replica::Descriptor> replicas;
+        std::vector<std::vector<Slice>> slices;
+        for (; end < group.replicas.size(); ++end) {
+            const size_t size = CalculateSliceSize(group.slices[end]);
+            if (size > available) break;
+            available -= size;
+            deadline = std::min(deadline, deadline_for(end));
+            replicas.push_back(group.replicas[end]);
+            slices.emplace_back(std::move(group.slices[end]));
+        }
+        auto future =
+            submitter.submit_batch(replicas, slices, opcode, intent, deadline);
+        // Terminal local status releases confirmed staging; the SDK keeps
+        // unconfirmed staging isolated. Do not submit a second live chunk.
+        const ErrorCode result =
+            future ? future->get() : ErrorCode::TRANSFER_FAIL;
+        consume(begin, end, future, result);
+        begin = end;
+    }
+}
+
+}  // namespace
+
 Client::Client(const std::string& local_hostname,
                const std::string& metadata_connstring,
                const std::string& protocol,
@@ -2008,40 +2056,17 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         // here, so a large batch does not reserve its entire byte footprint.
         for (auto& item : pending_transfers) std::get<2>(item).get();
     }
-    const size_t staging_capacity =
-        owned_reads ? TransferSubmitter::storeStagingCapacityBytes() : 0;
+    const auto capacity =
+        owned_reads
+            ? std::optional(TransferSubmitter::storeStagingCapacityBytes())
+            : std::nullopt;
     for (auto& [endpoint, group] : target_groups) {
-        if (owned_reads) {
-            for (size_t begin = 0; begin < group.indexes.size();) {
-                const size_t first_size =
-                    CalculateSliceSize(group.slices[begin]);
-                if (first_size > staging_capacity) {
-                    const auto index = group.indexes[begin];
-                    if (hot_cache_ && group.cache_used[begin])
-                        hot_cache_->ReleaseHotKey(object_keys[index]);
-                    LOG(ERROR)
-                        << "Store object exceeds staging capacity, bytes="
-                        << first_size << ", capacity=" << staging_capacity;
-                    results[index] = tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
-                    ++begin;
-                    continue;
-                }
-                size_t end = begin;
-                size_t bytes = 0;
-                std::vector<Replica::Descriptor> replicas;
-                std::vector<std::vector<Slice>> chunk;
-                while (end < group.indexes.size()) {
-                    const size_t size = CalculateSliceSize(group.slices[end]);
-                    if (size > staging_capacity - bytes) break;
-                    bytes += size;
-                    replicas.push_back(group.replicas[end]);
-                    chunk.emplace_back(std::move(group.slices[end]));
-                    ++end;
-                }
-                auto future = transfer_submitter_->submit_batch(
-                    replicas, chunk, TransferRequest::READ,
-                    TransferIntent::kForegroundGet, group.deadline);
-                if (future) future->get();
+        SubmitStoreGroup(
+            *transfer_submitter_, group, TransferRequest::READ,
+            TransferIntent::kForegroundGet, capacity,
+            [&](size_t) { return group.deadline; },
+            [&](size_t begin, size_t end,
+                const std::optional<TransferFuture>& future, ErrorCode error) {
                 for (size_t j = begin; j < end; ++j) {
                     const size_t index = group.indexes[j];
                     const auto& key = object_keys[index];
@@ -2049,41 +2074,16 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                         pending_transfers.emplace_back(
                             index, key, future->share(), group.replicas[j],
                             group.cache_used[j]);
-                    } else {
-                        if (hot_cache_ && group.cache_used[j])
-                            hot_cache_->ReleaseHotKey(key);
-                        LOG(ERROR)
-                            << "Failed to submit Store chunk to " << endpoint
-                            << ", key=" << key << ", chunk_bytes=" << bytes;
-                        results[index] =
-                            tl::unexpected(ErrorCode::TRANSFER_FAIL);
+                        continue;
                     }
+                    if (hot_cache_ && group.cache_used[j])
+                        hot_cache_->ReleaseHotKey(key);
+                    LOG(ERROR)
+                        << "Store batch read rejected, key=" << key
+                        << ", endpoint=" << endpoint << ", error=" << error;
+                    results[index] = tl::unexpected(error);
                 }
-                begin = end;
-            }
-            continue;
-        }
-        auto future = transfer_submitter_->submit_batch(
-            group.replicas, group.slices, TransferRequest::READ,
-            TransferIntent::kForegroundGet, group.deadline);
-        for (size_t j = 0; j < group.indexes.size(); ++j) {
-            const size_t index = group.indexes[j];
-            const auto& key = object_keys[index];
-            if (!future) {
-                if (hot_cache_ && group.cache_used[j]) {
-                    hot_cache_->ReleaseHotKey(key);
-                }
-                LOG(ERROR) << "Failed to submit batch transfer to " << endpoint
-                           << " for key: " << key;
-                results[index] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
-                continue;
-            }
-            pending_transfers.emplace_back(index, key, future->share(),
-                                           group.replicas[j],
-                                           group.cache_used[j]);
-        }
-        VLOG(1) << "Submitted batch read of " << group.indexes.size()
-                << " keys from " << endpoint;
+            });
     }
 
     if (!dfs_read_requests.empty()) {
@@ -3857,72 +3857,39 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 << " transfers for key " << op.key;
     }
 
-    const bool owned_writes = UsesOwnedStoreTransfers();
-    const size_t staging_capacity =
-        owned_writes ? TransferSubmitter::storeStagingCapacityBytes() : 0;
+    const auto capacity =
+        UsesOwnedStoreTransfers()
+            ? std::optional(TransferSubmitter::storeStagingCapacityBytes())
+            : std::nullopt;
     for (auto& [endpoint, group] : target_groups) {
-        if (owned_writes && !transfer_submitter_->canUseLocalMemcpy(endpoint)) {
-            for (size_t begin = 0; begin < group.ops.size();) {
-                if (CalculateSliceSize(group.slices[begin]) >
-                    staging_capacity) {
-                    auto& op = *group.ops[begin++];
-                    op.transfer_summary.RecordFailure(
-                        ReplicaType::MEMORY, ErrorCode::BUFFER_OVERFLOW);
-                    op.AppendFailureContext(
-                        "Store object exceeds staging capacity");
-                    continue;
-                }
-                size_t end = begin;
-                size_t bytes = 0;
-                auto deadline = std::chrono::steady_clock::time_point::max();
-                std::vector<Replica::Descriptor> replicas;
-                std::vector<std::vector<Slice>> slices;
-                for (; end < group.ops.size(); ++end) {
-                    const size_t size = CalculateSliceSize(group.slices[end]);
-                    if (size > staging_capacity - bytes) break;
-                    bytes += size;
-                    deadline = std::min(
-                        deadline, StoreWriteDeadline(group.replicas[end],
-                                                     group.ops[end]->started));
-                    replicas.emplace_back(std::move(group.replicas[end]));
-                    slices.emplace_back(std::move(group.slices[end]));
-                }
-                auto future = transfer_submitter_->submit_batch(
-                    replicas, slices, TransferRequest::WRITE,
-                    TransferIntent::kUnspecified, deadline);
-                // Observe and release one chunk's staging before asking for
-                // the next. An unconfirmed operation remains owned by the SDK.
-                const ErrorCode result =
-                    future ? future->get() : ErrorCode::TRANSFER_FAIL;
+        const auto staged =
+            capacity && !transfer_submitter_->canUseLocalMemcpy(endpoint)
+                ? capacity
+                : std::nullopt;
+        SubmitStoreGroup(
+            *transfer_submitter_, group, TransferRequest::WRITE,
+            TransferIntent::kUnspecified, staged,
+            [&](size_t i) {
+                return StoreWriteDeadline(group.replicas[i],
+                                          group.ops[i]->started);
+            },
+            [&](size_t begin, size_t end,
+                const std::optional<TransferFuture>& future, ErrorCode result) {
                 for (size_t i = begin; i < end; ++i) {
                     auto& op = *group.ops[i];
-                    if (result == ErrorCode::OK) {
+                    if (future && !staged) {
+                        op.pending_transfers.emplace_back(ReplicaType::MEMORY,
+                                                          future->share());
+                    } else if (result == ErrorCode::OK) {
                         op.transfer_summary.RecordSuccess(ReplicaType::MEMORY);
                     } else {
                         op.transfer_summary.RecordFailure(ReplicaType::MEMORY,
                                                           result);
                         op.AppendFailureContext(
-                            "Store write chunk failed for " + endpoint);
+                            "Store write batch failed for " + endpoint);
                     }
                 }
-                begin = end;
-            }
-            continue;
-        }
-        auto submit_result = transfer_submitter_->submit_batch(
-            group.replicas, group.slices, TransferRequest::WRITE,
-            TransferIntent::kUnspecified, group.deadline);
-        for (auto* op : group.ops) {
-            if (!submit_result) {
-                op->transfer_summary.RecordFailure(ReplicaType::MEMORY,
-                                                   ErrorCode::TRANSFER_FAIL);
-                op->AppendFailureContext("Failed to submit batch transfer to " +
-                                         endpoint);
-                continue;
-            }
-            op->pending_transfers.emplace_back(ReplicaType::MEMORY,
-                                               submit_result->share());
-        }
+            });
     }
 }
 
