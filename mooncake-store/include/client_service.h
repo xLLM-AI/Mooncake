@@ -1135,7 +1135,8 @@ class Client {
         const std::vector<ObjectKey>& keys,
         const std::vector<std::vector<Slice>>& batched_slices);
     void StartBatchPut(std::vector<PutOperation>& ops,
-                       const ReplicateConfig& config);
+                       const ReplicateConfig& config,
+                       bool allow_write_attempt = true);
     void ComputeBatchObjectChecksums(std::vector<PutOperation>& ops);
     void StageWriteBuffersForRemoteReplicas(std::vector<PutOperation>& ops,
                                             const WriteBufferStager& stager);

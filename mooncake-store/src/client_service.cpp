@@ -3507,9 +3507,14 @@ void Client::healDanglingLocalDiskBatchStarts(
 }
 
 void Client::StartBatchPut(std::vector<PutOperation>& ops,
-                           const ReplicateConfig& input_config) {
+                           const ReplicateConfig& input_config,
+                           bool allow_write_attempt) {
     auto base_config = input_config;
-    if (UsesOwnedStoreTransfers()) base_config.fence_write_attempt = true;
+    if (!allow_write_attempt) {
+        base_config.fence_write_attempt.reset();
+    } else if (UsesOwnedStoreTransfers()) {
+        base_config.fence_write_attempt = true;
+    }
     std::vector<std::string> keys;
     std::vector<std::vector<uint64_t>> slice_lengths;
     std::vector<size_t> active_indices;
@@ -3852,7 +3857,58 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 << " transfers for key " << op.key;
     }
 
+    const bool owned_writes = UsesOwnedStoreTransfers();
+    const size_t staging_capacity =
+        owned_writes ? TransferSubmitter::storeStagingCapacityBytes() : 0;
     for (auto& [endpoint, group] : target_groups) {
+        if (owned_writes && !transfer_submitter_->canUseLocalMemcpy(endpoint)) {
+            for (size_t begin = 0; begin < group.ops.size();) {
+                if (CalculateSliceSize(group.slices[begin]) >
+                    staging_capacity) {
+                    auto& op = *group.ops[begin++];
+                    op.transfer_summary.RecordFailure(
+                        ReplicaType::MEMORY, ErrorCode::BUFFER_OVERFLOW);
+                    op.AppendFailureContext(
+                        "Store object exceeds staging capacity");
+                    continue;
+                }
+                size_t end = begin;
+                size_t bytes = 0;
+                auto deadline = std::chrono::steady_clock::time_point::max();
+                std::vector<Replica::Descriptor> replicas;
+                std::vector<std::vector<Slice>> slices;
+                for (; end < group.ops.size(); ++end) {
+                    const size_t size = CalculateSliceSize(group.slices[end]);
+                    if (size > staging_capacity - bytes) break;
+                    bytes += size;
+                    deadline = std::min(
+                        deadline, StoreWriteDeadline(group.replicas[end],
+                                                     group.ops[end]->started));
+                    replicas.emplace_back(std::move(group.replicas[end]));
+                    slices.emplace_back(std::move(group.slices[end]));
+                }
+                auto future = transfer_submitter_->submit_batch(
+                    replicas, slices, TransferRequest::WRITE,
+                    TransferIntent::kUnspecified, deadline);
+                // Observe and release one chunk's staging before asking for
+                // the next. An unconfirmed operation remains owned by the SDK.
+                const ErrorCode result =
+                    future ? future->get() : ErrorCode::TRANSFER_FAIL;
+                for (size_t i = begin; i < end; ++i) {
+                    auto& op = *group.ops[i];
+                    if (result == ErrorCode::OK) {
+                        op.transfer_summary.RecordSuccess(ReplicaType::MEMORY);
+                    } else {
+                        op.transfer_summary.RecordFailure(ReplicaType::MEMORY,
+                                                          result);
+                        op.AppendFailureContext(
+                            "Store write chunk failed for " + endpoint);
+                    }
+                }
+                begin = end;
+            }
+            continue;
+        }
         auto submit_result = transfer_submitter_->submit_batch(
             group.replicas, group.slices, TransferRequest::WRITE,
             TransferIntent::kUnspecified, group.deadline);
@@ -3867,8 +3923,6 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
             op->pending_transfers.emplace_back(ReplicaType::MEMORY,
                                                submit_result->share());
         }
-        VLOG(1) << "Submitted batch write of " << group.ops.size()
-                << " replicas to " << endpoint;
     }
 }
 
@@ -4685,7 +4739,9 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
         batched_slices[i] = {Slice{nullptr, object_sizes[i]}};
     }
     std::vector<PutOperation> ops = CreatePutOperations(keys, batched_slices);
-    StartBatchPut(ops, client_cfg);
+    // Range sessions may use native scatter and key-only finalization. Do not
+    // negotiate the foreground staged-write protocol for that path.
+    StartBatchPut(ops, client_cfg, /*allow_write_attempt=*/false);
 
     for (size_t i = 0; i < ops.size(); ++i) {
         if (ops[i].IsResolved()) {
