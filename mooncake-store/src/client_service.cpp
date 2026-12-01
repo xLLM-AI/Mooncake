@@ -3744,6 +3744,29 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
             std::chrono::steady_clock::time_point::max();
     };
     std::unordered_map<std::string, TargetWriteGroup> target_groups;
+    const auto capacity =
+        UsesOwnedStoreTransfers()
+            ? std::optional(TransferSubmitter::storeStagingCapacityBytes())
+            : std::nullopt;
+    // Ungrouped writes use individual batches, but they still share one
+    // staging pool. Drain a bounded wave before admitting more staged bytes.
+    std::vector<std::pair<PutOperation*, TransferFuture>> staged_writes;
+    size_t staged_bytes = 0;
+    const auto drain_staged = [&] {
+        for (auto& [op, future] : staged_writes) {
+            const ErrorCode result = future.get();
+            if (result == ErrorCode::OK) {
+                op->transfer_summary.RecordSuccess(ReplicaType::MEMORY);
+            } else {
+                op->transfer_summary.RecordFailure(ReplicaType::MEMORY, result);
+                op->AppendFailureContext("Staged store write failed");
+            }
+        }
+        // Retired buffers return to the pool; uncertain I/O remains owned by
+        // the SDK, so resetting this wave's budget is not a reuse proof.
+        staged_writes.clear();
+        staged_bytes = 0;
+    };
 
     for (auto& op : ops) {
         // Skip operations that already failed in previous stages
@@ -3798,6 +3821,23 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 const auto replica_type = replica.is_memory_replica()
                                               ? ReplicaType::MEMORY
                                               : ReplicaType::NOF_SSD;
+                const bool needs_staging =
+                    capacity && replica.is_memory_replica() &&
+                    !transfer_submitter_->canUseLocalMemcpy(
+                        replica.get_memory_descriptor()
+                            .buffer_descriptor.transport_endpoint_);
+                const size_t bytes =
+                    needs_staging ? CalculateSliceSize(op.slices) : 0;
+                if (needs_staging) {
+                    if (bytes > *capacity) {
+                        op.transfer_summary.RecordFailure(
+                            replica_type, ErrorCode::BUFFER_OVERFLOW);
+                        op.AppendFailureContext(
+                            "Store object exceeds staging capacity");
+                        continue;
+                    }
+                    if (bytes > *capacity - staged_bytes) drain_staged();
+                }
                 std::optional<TransferFuture> submit_result;
                 if (replica.is_nof_replica()) {
                     auto contiguous_range = GetContiguousSliceRange(op.slices);
@@ -3832,8 +3872,13 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                     continue;
                 }
 
-                op.pending_transfers.emplace_back(
-                    replica_type, std::move(submit_result.value()));
+                if (needs_staging) {
+                    staged_writes.emplace_back(&op, std::move(*submit_result));
+                    staged_bytes += bytes;
+                } else {
+                    op.pending_transfers.emplace_back(
+                        replica_type, std::move(*submit_result));
+                }
             }
         }
 
@@ -3841,10 +3886,7 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 << " transfers for key " << op.key;
     }
 
-    const auto capacity =
-        UsesOwnedStoreTransfers()
-            ? std::optional(TransferSubmitter::storeStagingCapacityBytes())
-            : std::nullopt;
+    drain_staged();
     for (auto& [endpoint, group] : target_groups) {
         const auto staged =
             capacity && !transfer_submitter_->canUseLocalMemcpy(endpoint)
