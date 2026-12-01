@@ -24,7 +24,6 @@
 
 #include <chrono>
 #include <cstdlib>
-#include <cstring>
 #include <map>
 #include <unistd.h>
 
@@ -206,21 +205,29 @@ void TransferExecutorBase::ParseExecutorEnvIntoInitParams(InitParams& params) {
     }
     params.client_server_mode =
         adxl::IsAdxlFeatureSupported(adxl::CLIENT_SERVER_COMM);
-    char* buffer_pool = std::getenv("ASCEND_BUFFER_POOL");
-    if (buffer_pool && std::strcmp(buffer_pool, "0:0") != 0) {
-        params.use_buffer_pool = true;
+    const char* pool = nullptr;
+    if (globalConfig().ascend_store_te_init) {
+        pool = std::getenv("ASCEND_STORE_BUFFER_POOL");
+    }
+    if (pool == nullptr) {
+        pool = std::getenv("ASCEND_BUFFER_POOL");
+    }
+    if (pool != nullptr) {
+        params.buffer_pool = pool;
     }
 }
 
 int TransferExecutorBase::initEngines() {
-    if (params_.use_buffer_pool && params_.use_async_transfer) {
+    if (getUseBufferPool() && params_.use_async_transfer) {
         LOG(ERROR) << "Buffer pool mode does not support async transfer.";
         return -1;
     }
-    if (params_.use_buffer_pool && params_.client_server_mode) {
+    if (getUseBufferPool() && params_.client_server_mode) {
         LOG(ERROR) << "Client-Server mode only supports BufferPool=0:0, got "
-                   << "a nonzero ASCEND_BUFFER_POOL. Unset ASCEND_BUFFER_POOL "
-                   << "or disable Client-Server mode.";
+                   << params_.buffer_pool
+                   << ". Set the effective ASCEND_BUFFER_POOL or "
+                   << "ASCEND_STORE_BUFFER_POOL to 0:0, or disable "
+                   << "Client-Server mode.";
         return -1;
     }
     local_copy_engine_ = std::make_unique<LocalCopyEngine>();
@@ -287,17 +294,9 @@ int TransferExecutorBase::initEngines() {
 
     options[kAutoConnect] = params_.auto_connect ? kEnabled : kDisabled;
 
-    options["adxl.BufferPool"] = "0:0";
-    char* buffer_pool = std::getenv("ASCEND_BUFFER_POOL");
-    if (buffer_pool) {
-        options["adxl.BufferPool"] = buffer_pool;
-        if (std::strcmp(buffer_pool, "0:0") != 0) {
-            LOG(INFO) << "Set adxl.BufferPool to:" << buffer_pool;
-            if (params_.use_async_transfer) {
-                LOG(ERROR) << "Buffer pool mode do not support async transfer.";
-                return -1;
-            }
-        }
+    options["adxl.BufferPool"] = params_.buffer_pool.c_str();
+    if (getUseBufferPool()) {
+        LOG(INFO) << "Set adxl.BufferPool to:" << params_.buffer_pool;
     }
 
     if (params_.use_fabric_mem) {

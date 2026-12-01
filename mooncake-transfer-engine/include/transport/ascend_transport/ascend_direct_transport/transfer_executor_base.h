@@ -60,7 +60,7 @@ class TransferExecutorBase {
         bool use_async_transfer = false;
         bool auto_connect = false;
         bool use_short_connection = false;
-        bool use_buffer_pool = false;
+        std::string buffer_pool = "0:0";
         bool agent_mode = false;
         bool roce_mode = false;
         bool use_fabric_mem = false;
@@ -94,7 +94,7 @@ class TransferExecutorBase {
     const std::vector<aclrtContext>& getLocalEngineContexts() const {
         return local_engine_contexts_;
     }
-    bool getUseBufferPool() const { return params_.use_buffer_pool; }
+    bool getUseBufferPool() const { return params_.buffer_pool != "0:0"; }
 
     static void ParseExecutorEnvIntoInitParams(InitParams& params);
 
