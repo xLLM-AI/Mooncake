@@ -695,6 +695,8 @@ class TransferSubmitter {
         TransferIntent intent = TransferIntent::kUnspecified);
 
     [[nodiscard]] bool usesOwnedStoreTransfers() const;
+    [[nodiscard]] bool usesOwnedStoreBuffers() const;
+    bool enableClassicRdmaHostBufferStaging();
     static size_t storeStagingCapacityBytes();
     [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
 
@@ -722,6 +724,7 @@ class TransferSubmitter {
     std::mutex store_buffer_mutex_;
     std::shared_ptr<ClientBufferAllocator> store_buffer_allocator_;
     bool store_buffer_registration_failed_ = false;
+    std::atomic<bool> rdma_host_buffer_staging_{false};
     std::unique_ptr<MemcpyWorkerPool> memcpy_pool_;
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
     NofMetric* nof_metric_ = nullptr;

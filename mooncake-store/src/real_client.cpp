@@ -1700,6 +1700,10 @@ int RealClient::setup_real(
         tenant_id, enable_client_http_server, client_http_port));
 }
 
+bool RealClient::enable_classic_rdma_host_buffer_staging() {
+    return client_ && client_->EnableClassicRdmaHostBufferStaging();
+}
+
 namespace {
 // Helper to get value from config dict with default
 inline std::string get_config(const ConfigDict &config, const std::string &key,

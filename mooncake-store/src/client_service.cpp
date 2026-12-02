@@ -1436,6 +1436,11 @@ bool Client::UsesOwnedStoreTransfers() const {
            transfer_submitter_->usesOwnedStoreTransfers();
 }
 
+bool Client::EnableClassicRdmaHostBufferStaging() {
+    return transfer_submitter_ &&
+           transfer_submitter_->enableClassicRdmaHostBufferStaging();
+}
+
 std::chrono::steady_clock::time_point Client::StoreReadDeadline(
     const QueryResult& query) const {
     // The master grants the normal read window plus a fallback tail. Do not
@@ -2043,7 +2048,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                                        cache_used);
     }
 
-    const bool owned_reads = UsesOwnedStoreTransfers();
+    const bool owned_reads = transfer_submitter_->usesOwnedStoreBuffers();
     if (owned_reads) {
         // Return staging from earlier per-key reads before submitting a
         // capacity-sized chunk. Only one protected endpoint chunk is live
@@ -3739,7 +3744,7 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
     };
     std::unordered_map<std::string, TargetWriteGroup> target_groups;
     const auto capacity =
-        UsesOwnedStoreTransfers()
+        transfer_submitter_->usesOwnedStoreBuffers()
             ? std::optional(TransferSubmitter::storeStagingCapacityBytes())
             : std::nullopt;
     // Ungrouped writes use individual batches, but they still share one

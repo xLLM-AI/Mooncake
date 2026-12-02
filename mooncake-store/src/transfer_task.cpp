@@ -1862,6 +1862,17 @@ bool TransferSubmitter::usesOwnedStoreTransfers() const {
            (engine_.isTcpOnly() || engine_.getTransport("ascend"));
 }
 
+bool TransferSubmitter::enableClassicRdmaHostBufferStaging() {
+    if (tent_engine_ || !engine_.getTransport("rdma")) return false;
+    rdma_host_buffer_staging_.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+bool TransferSubmitter::usesOwnedStoreBuffers() const {
+    return usesOwnedStoreTransfers() ||
+           rdma_host_buffer_staging_.load(std::memory_order_relaxed);
+}
+
 std::optional<TransferFuture> TransferSubmitter::submitTransfer(
     std::vector<TransferRequest>& requests, TransferIntent intent,
     std::chrono::steady_clock::time_point deadline,
@@ -1871,7 +1882,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
     BatchID batch_id = INVALID_BATCH_ID;
     Status s;
     std::shared_ptr<StoreTransferBuffer> buffer;
-    if (protect_store_buffers && usesOwnedStoreTransfers()) {
+    if (protect_store_buffers && usesOwnedStoreBuffers()) {
         deadline = std::min(
             deadline, std::chrono::steady_clock::now() + kStoreTransferWait);
         if (std::chrono::steady_clock::now() >= deadline) return std::nullopt;
