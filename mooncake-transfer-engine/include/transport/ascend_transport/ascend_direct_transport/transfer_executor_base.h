@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -61,6 +62,7 @@ class TransferExecutorBase {
         bool auto_connect = false;
         bool use_short_connection = false;
         std::string buffer_pool = "0:0";
+        std::optional<std::string> local_comm_res;
         bool agent_mode = false;
         bool roce_mode = false;
         bool use_fabric_mem = false;
