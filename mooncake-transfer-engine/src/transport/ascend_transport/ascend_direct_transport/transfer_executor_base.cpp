@@ -21,6 +21,11 @@
 #include "transport/ascend_transport/ascend_direct_transport/utils.h"
 
 #include <glog/logging.h>
+#if __has_include(<jsoncpp/json/json.h>)
+#include <jsoncpp/json/json.h>
+#else
+#include <json/json.h>
+#endif
 
 #include <chrono>
 #include <cstdlib>
@@ -38,6 +43,22 @@ constexpr const char* kEnabled = "1";
 constexpr const char* kDisabled = "0";
 constexpr int32_t kTransferRetryTimes = 2;
 constexpr int kMaxAdxlInitAttempts = 4;
+
+bool RequestsClientServerMode(const std::string& local_comm_res) {
+    Json::CharReaderBuilder builder;
+    builder["collectComments"] = false;
+    Json::Value root;
+    std::string error;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    const char* begin = local_comm_res.data();
+    if (!reader->parse(begin, begin + local_comm_res.size(), &root, &error) ||
+        !root.isObject()) {
+        // Preserve the caller's option. ADXL validates it when initializing.
+        return false;
+    }
+    const auto& version = root["version"];
+    return version.isString() && version.asString() == "1.3";
+}
 
 void markSlicesFailed(const std::vector<Transport::Slice*>& slice_list) {
     for (auto* slice : slice_list) {
@@ -203,8 +224,15 @@ void TransferExecutorBase::ParseExecutorEnvIntoInitParams(InitParams& params) {
         params.auto_connect = true;
         LOG(INFO) << "AutoConnect enabled by capability probe";
     }
+    // A supported capability is not an opt-in: deploying this SDK must not
+    // switch an existing TE to HIXL Client-Server without configuration.
+    params.local_comm_res.reset();
+    if (const char* local_comm_res = std::getenv("ASCEND_LOCAL_COMM_RES")) {
+        params.local_comm_res = local_comm_res;
+    }
     params.client_server_mode =
-        adxl::IsAdxlFeatureSupported(adxl::CLIENT_SERVER_COMM);
+        params.local_comm_res &&
+        RequestsClientServerMode(*params.local_comm_res);
     const char* pool = nullptr;
     if (globalConfig().ascend_store_te_init) {
         pool = std::getenv("ASCEND_STORE_BUFFER_POOL");
@@ -284,12 +312,9 @@ int TransferExecutorBase::initEngines() {
             LOG(INFO) << "Set RdmaServiceLevel to:" << rdma_sl;
         }
     }
-    char* local_comm_res = std::getenv("ASCEND_LOCAL_COMM_RES");
-    if (local_comm_res) {
-        options["adxl.LocalCommRes"] = local_comm_res;
-        LOG(INFO) << "Set LocalCommRes to:" << local_comm_res;
-    } else if (params_.client_server_mode) {
-        options["adxl.LocalCommRes"] = R"({"version":"1.3"})";
+    if (params_.local_comm_res) {
+        options["adxl.LocalCommRes"] = params_.local_comm_res->c_str();
+        LOG(INFO) << "Set LocalCommRes to:" << *params_.local_comm_res;
     }
 
     options[kAutoConnect] = params_.auto_connect ? kEnabled : kDisabled;

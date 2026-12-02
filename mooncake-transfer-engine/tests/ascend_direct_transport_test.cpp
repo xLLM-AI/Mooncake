@@ -3252,9 +3252,8 @@ TEST_F(AscendDirectTransportTest,
 }
 
 // -----------------------------------------------------------------------------
-// Client-Server mode: when capability is supported and user did not set
-// ASCEND_LOCAL_COMM_RES, Mooncake auto-injects LocalCommRes={"version":"1.3"}
-// so EngineFactory selects HixlEngine (HixlCS path).
+// Client-Server mode requires an explicit ASCEND_LOCAL_COMM_RES version 1.3.
+// A capability probe alone must not change the default transport mode.
 // -----------------------------------------------------------------------------
 
 class ClientServerModeTest : public AscendDirectTransportTest {
@@ -3262,21 +3261,56 @@ class ClientServerModeTest : public AscendDirectTransportTest {
     void SetUp() override {
         AscendDirectTransportTest::SetUp();
         unsetenv("ASCEND_LOCAL_COMM_RES");
+        unsetenv("ASCEND_BUFFER_POOL");
+        unsetenv("ASCEND_STORE_BUFFER_POOL");
     }
     void TearDown() override {
         unsetenv("ASCEND_LOCAL_COMM_RES");
+        unsetenv("ASCEND_BUFFER_POOL");
+        unsetenv("ASCEND_STORE_BUFFER_POOL");
         AscendDirectTransportTest::TearDown();
     }
 };
 
-TEST_F(ClientServerModeTest, AutoInjectLocalCommResWhenSupported) {
+TEST_F(ClientServerModeTest, SupportedCapabilityDoesNotEnableClientServer) {
     adxl_mock::set_capability_result(adxl::SUCCESS, 1);
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
     const auto opts = adxl_mock::get_last_init_options();
     auto it = opts.find("adxl.LocalCommRes");
-    ASSERT_NE(it, opts.end());
-    EXPECT_EQ(it->second, R"({"version":"1.3"})");
+    EXPECT_EQ(it, opts.end());
+}
+
+TEST_F(ClientServerModeTest, LegacyDefaultSupportsRoleSpecificBufferPools) {
+    adxl_mock::set_capability_result(adxl::SUCCESS, 1);
+    setenv("ASCEND_BUFFER_POOL", "0:0", 1);
+    setenv("ASCEND_STORE_BUFFER_POOL", "4:8", 1);
+
+    {
+        StoreTeInitScope scope(false);
+        auto transport = createTransport();
+        ASSERT_NE(transport, nullptr);
+        const auto opts = adxl_mock::get_last_init_options();
+        EXPECT_EQ(opts.find("adxl.LocalCommRes"), opts.end());
+        EXPECT_EQ(opts.at("adxl.BufferPool"), "0:0");
+    }
+    {
+        StoreTeInitScope scope(true);
+        auto transport = createTransport();
+        ASSERT_NE(transport, nullptr);
+        const auto opts = adxl_mock::get_last_init_options();
+        EXPECT_EQ(opts.find("adxl.LocalCommRes"), opts.end());
+        EXPECT_EQ(opts.at("adxl.BufferPool"), "4:8");
+    }
+}
+
+TEST_F(ClientServerModeTest, PreservesExplicitEmptyOption) {
+    adxl_mock::set_capability_result(adxl::SUCCESS, 1);
+    setenv("ASCEND_LOCAL_COMM_RES", "", 1);
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+    EXPECT_TRUE(
+        adxl_mock::get_last_init_options().at("adxl.LocalCommRes").empty());
 }
 
 TEST_F(ClientServerModeTest, NoInjectWhenNotSupported) {
@@ -3287,33 +3321,37 @@ TEST_F(ClientServerModeTest, NoInjectWhenNotSupported) {
     EXPECT_EQ(opts.find("adxl.LocalCommRes"), opts.end());
 }
 
-TEST_F(ClientServerModeTest, UserEnvOverridesAutoInject) {
+TEST_F(ClientServerModeTest, PreservesExplicitLegacyModeWithBufferPool) {
     adxl_mock::set_capability_result(adxl::SUCCESS, 1);
     setenv("ASCEND_LOCAL_COMM_RES", R"({"version":"1.2"})", 1);
+    setenv("ASCEND_BUFFER_POOL", "4:8", 1);
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
     const auto opts = adxl_mock::get_last_init_options();
     auto it = opts.find("adxl.LocalCommRes");
     ASSERT_NE(it, opts.end());
     EXPECT_EQ(it->second, R"({"version":"1.2"})");
+    EXPECT_EQ(opts.at("adxl.BufferPool"), "4:8");
 }
 
 TEST_F(ClientServerModeTest, RejectNonzeroBufferPoolInClientServerMode) {
     // HIXL CS mode only supports BufferPool=0:0; a nonzero ASCEND_BUFFER_POOL
     // must be rejected before initialization instead of failing inside HIXL.
     adxl_mock::set_capability_result(adxl::SUCCESS, 1);
+    setenv("ASCEND_LOCAL_COMM_RES", R"({ "version" : "1.3" })", 1);
     setenv("ASCEND_BUFFER_POOL", "4:8", 1);
     auto transport = createTransport();
     EXPECT_EQ(transport, nullptr);
-    unsetenv("ASCEND_BUFFER_POOL");
 }
 
 TEST_F(ClientServerModeTest, AcceptZeroBufferPoolInClientServerMode) {
     adxl_mock::set_capability_result(adxl::SUCCESS, 1);
+    setenv("ASCEND_LOCAL_COMM_RES", R"({"version":"1.3"})", 1);
     setenv("ASCEND_BUFFER_POOL", "0:0", 1);
     auto transport = createTransport();
-    EXPECT_NE(transport, nullptr);
-    unsetenv("ASCEND_BUFFER_POOL");
+    ASSERT_NE(transport, nullptr);
+    const auto opts = adxl_mock::get_last_init_options();
+    EXPECT_EQ(opts.at("adxl.LocalCommRes"), R"({"version":"1.3"})");
 }
 
 // Bind the real transport without a remote server; only device resolution
