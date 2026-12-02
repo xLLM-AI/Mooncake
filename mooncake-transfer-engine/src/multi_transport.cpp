@@ -243,8 +243,12 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
         "BatchID is invalid because cleanup has been deferred");
     deferred_cleanup_batches_.emplace(batch_id, before_delete);
     deferred_cleanup_cv_.notify_one();
-    LOG(WARNING) << "Batch " << batch_id
-                 << " is still busy; cleanup has been deferred";
+    LOG_EVERY_N(WARNING, 64)
+        << "PREFILL_DIAG event=te_reap_queued"
+        << " pending_batches=" << deferred_cleanup_batches_.size()
+        << " owns_store_buffer=" << static_cast<bool>(desc.store_buffer_owner)
+        << " initial_status=" << status.code()
+        << " force_after_s=" << deferred_cleanup_timeout_.count();
     return deferred;
 }
 
@@ -484,6 +488,15 @@ void MultiTransport::deferredCleanupLoop() {
             const Status status = tryFreeBatchID(
                 it->first, it->second.before_delete, &it->second);
             if (status.ok()) {
+                LOG_EVERY_N(INFO, 128)
+                    << "PREFILL_DIAG event=te_reap_retired"
+                    << " age_ms="
+                    << std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() -
+                           it->second.enqueued_at)
+                           .count()
+                    << " pending_before_erase="
+                    << deferred_cleanup_batches_.size();
                 it = deferred_cleanup_batches_.erase(it);
                 continue;
             }
