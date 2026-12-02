@@ -26,6 +26,7 @@
 #include <future>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -2546,6 +2547,48 @@ TEST_F(HighAvailabilityTest, WaitForViewChangeReturnsPromptlyOnLeaderLoss) {
     EXPECT_FALSE(changed->current_view.has_value());
     // Must be driven by the watch (key deleted at ~300ms), not the 5s timeout.
     EXPECT_LT(elapsed, std::chrono::seconds(3));
+}
+
+TEST_F(HighAvailabilityTest, WaitForViewChangeCanBeCancelledWhileStable) {
+    if (auto skip_reason = GetEtcdSkipReason(); skip_reason.has_value()) {
+        GTEST_SKIP() << *skip_reason;
+    }
+
+    auto coordinator = CreateEtcdCoordinatorOrNull(FLAGS_etcd_endpoints);
+    ASSERT_NE(coordinator, nullptr);
+    auto acquire = coordinator->TryAcquireLeadership("0.0.0.0:4444");
+    ASSERT_TRUE(acquire.has_value());
+    ASSERT_EQ(ha::AcquireLeadershipStatus::ACQUIRED, acquire->status);
+    ASSERT_TRUE(acquire->session.has_value());
+    const auto session = *acquire->session;
+    ASSERT_EQ(ErrorCode::OK, coordinator->PublishServiceReady(session));
+
+    std::stop_source stop;
+    const auto start = std::chrono::steady_clock::now();
+    auto pending = std::async(std::launch::async, [&] {
+        return coordinator->WaitForViewChange(session.view.view_version,
+                                              std::chrono::seconds(30),
+                                              stop.get_token());
+    });
+    EXPECT_EQ(std::future_status::timeout,
+              pending.wait_for(std::chrono::milliseconds(200)));
+    stop.request_stop();
+    ASSERT_EQ(std::future_status::ready,
+              pending.wait_for(std::chrono::seconds(3)));
+    auto result = pending.get();
+    ASSERT_TRUE(result.has_value());
+    EXPECT_FALSE(result->changed);
+    EXPECT_FALSE(result->timed_out);
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(4));
+
+    // Cancellation does not change the view or prevent a subsequent watch.
+    auto view =
+        coordinator->WaitForViewChange(std::nullopt, std::chrono::seconds(2));
+    ASSERT_TRUE(view.has_value());
+    ASSERT_TRUE(view->current_view.has_value());
+    EXPECT_EQ(session.view.view_version, view->current_view->view_version);
+    EXPECT_EQ(ErrorCode::OK, coordinator->ReleaseLeadership(session));
 }
 
 // WaitForViewChange must honor its timeout when the leader is stable: the watch

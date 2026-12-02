@@ -1290,7 +1290,7 @@ class Client {
     std::mutex leader_switch_mutex_;
     std::optional<ha::MasterView> current_master_view_;
     std::string direct_master_address_;
-    std::thread leader_monitor_thread_;
+    std::jthread leader_monitor_thread_;
     std::atomic<bool> leader_monitor_running_{false};
     std::thread storage_heartbeat_thread_;
     std::atomic<bool> storage_heartbeat_running_{false};
@@ -1302,7 +1302,7 @@ class Client {
     std::atomic<bool> rebuild_retry_pending_{false};
     ErrorCode ConnectMasterEndpoint(const std::string& address);
     ErrorCode SwitchLeader(const ha::MasterView& target_view);
-    void LeaderMonitorThreadMain();
+    void LeaderMonitorThreadMain(std::stop_token stop);
     void StorageHeartbeatThreadMain();
     void TaskPollThreadMain();
     void EnsureStorageControlPlaneStarted();

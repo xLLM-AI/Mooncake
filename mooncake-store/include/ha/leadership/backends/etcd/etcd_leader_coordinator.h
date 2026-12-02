@@ -35,6 +35,10 @@ class EtcdLeaderCoordinator final : public LeaderCoordinator {
         std::optional<ViewVersionId> known_version,
         std::chrono::milliseconds timeout) override;
 
+    tl::expected<ViewChangeResult, ErrorCode> WaitForViewChange(
+        std::optional<ViewVersionId> known_version,
+        std::chrono::milliseconds timeout, std::stop_token stop) override;
+
     tl::expected<std::unique_ptr<LeadershipMonitorHandle>, ErrorCode>
     StartLeadershipMonitor(const LeadershipSession& session,
                            LeadershipLostCallback on_leadership_lost) override;
