@@ -157,6 +157,8 @@ class Client {
     // ended up with (nullptr = NoF unavailable in this process).
     std::shared_ptr<NVMeoFInitiator> GetNofInitiatorForTesting() const;
 
+    bool EnableClassicRdmaHostBufferStaging();
+
     /**
      * @brief Retrieves data for a given key
      * @param object_key Key to retrieve
