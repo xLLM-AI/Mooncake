@@ -41,7 +41,7 @@ constexpr int kWatchEventBroken = 2;
 // the change means by re-reading the view.
 struct ViewChangeWatchState {
     std::mutex mutex;
-    std::condition_variable cv;
+    std::condition_variable_any cv;
     bool changed = false;
     bool broken = false;
 };
@@ -413,6 +413,16 @@ tl::expected<ViewChangeResult, ErrorCode>
 EtcdLeaderCoordinator::WaitForViewChange(
     std::optional<ViewVersionId> known_version,
     std::chrono::milliseconds timeout) {
+    return WaitForViewChange(known_version, timeout, {});
+}
+
+tl::expected<ViewChangeResult, ErrorCode>
+EtcdLeaderCoordinator::WaitForViewChange(
+    std::optional<ViewVersionId> known_version,
+    std::chrono::milliseconds timeout, std::stop_token stop) {
+    if (stop.stop_requested()) {
+        return ViewChangeResult{};
+    }
     auto err = EnsureConnected();
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
@@ -447,7 +457,10 @@ EtcdLeaderCoordinator::WaitForViewChange(
     // also avoids depending on a possibly-compacted historical revision. Later
     // iterations re-read under the same persistent watch, so the invariant
     // holds for the whole wait.
-    auto arm_watch = [this, state, &guard]() {
+    auto arm_watch = [this, state, &guard, stop]() {
+        if (stop.stop_requested()) {
+            return false;
+        }
         // Defensively clear any lingering watch on this key, then arm a new
         // one. Both calls are no-ops when nothing is registered. On the re-arm
         // path the old watch is already broken, so the stop wait returns fast.
@@ -475,6 +488,9 @@ EtcdLeaderCoordinator::WaitForViewChange(
     bool watching = timeout > kViewChangeFallbackPollInterval && arm_watch();
 
     while (true) {
+        if (stop.stop_requested()) {
+            return ViewChangeResult{};
+        }
         if (timeout <= std::chrono::milliseconds::zero() ||
             std::chrono::steady_clock::now() >= deadline) {
             return ViewChangeResult{
@@ -508,8 +524,11 @@ EtcdLeaderCoordinator::WaitForViewChange(
                 watching = true;
                 continue;
             }
-            std::this_thread::sleep_for(
-                std::min(kViewChangeFallbackPollInterval, remaining));
+            std::unique_lock<std::mutex> lock(state->mutex);
+            state->cv.wait_for(
+                lock, stop,
+                std::min(kViewChangeFallbackPollInterval, remaining),
+                [] { return false; });
             continue;
         }
 
@@ -521,7 +540,7 @@ EtcdLeaderCoordinator::WaitForViewChange(
         bool should_rearm = false;
         {
             std::unique_lock<std::mutex> lock(state->mutex);
-            state->cv.wait_for(lock, remaining, [state]() {
+            state->cv.wait_for(lock, stop, remaining, [state]() {
                 return state->changed || state->broken;
             });
             should_rearm = state->broken;

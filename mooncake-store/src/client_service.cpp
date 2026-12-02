@@ -520,6 +520,8 @@ Client::~Client() {
 
     leader_monitor_running_ = false;
     if (leader_monitor_thread_.joinable()) {
+        // Wake the etcd watch instead of waiting for its 30s re-sync interval.
+        leader_monitor_thread_.request_stop();
         leader_monitor_thread_.join();
     }
 
@@ -816,8 +818,9 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
         leader_coordinator_ = std::move(coordinator.value());
         direct_master_address_.clear();
         if (!leader_monitor_running_.exchange(true)) {
-            leader_monitor_thread_ =
-                std::thread([this]() { this->LeaderMonitorThreadMain(); });
+            leader_monitor_thread_ = std::jthread([this](std::stop_token stop) {
+                LeaderMonitorThreadMain(stop);
+            });
         }
         return ErrorCode::OK;
     } else {
@@ -896,7 +899,7 @@ ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
     return ErrorCode::OK;
 }
 
-void Client::LeaderMonitorThreadMain() {
+void Client::LeaderMonitorThreadMain(std::stop_token stop) {
     // WaitForViewChange now blocks on a backend watch and returns as soon as
     // leadership actually changes, so this timeout no longer drives polling
     // cadence -- it is only a periodic re-sync safety net that re-reads the
@@ -907,7 +910,7 @@ void Client::LeaderMonitorThreadMain() {
     constexpr auto kViewChangeTimeout = std::chrono::milliseconds(30000);
     constexpr auto kErrorRetryInterval = std::chrono::milliseconds(1000);
 
-    while (leader_monitor_running_.load()) {
+    while (leader_monitor_running_.load() && !stop.stop_requested()) {
         std::optional<ViewVersionId> known_version;
         {
             std::lock_guard<std::mutex> lock(leader_switch_mutex_);
@@ -917,7 +920,10 @@ void Client::LeaderMonitorThreadMain() {
         }
 
         auto view_change = leader_coordinator_->WaitForViewChange(
-            known_version, kViewChangeTimeout);
+            known_version, kViewChangeTimeout, stop);
+        if (stop.stop_requested()) {
+            return;
+        }
         if (!view_change) {
             LOG(WARNING) << "Failed to wait for leader view change: "
                          << toString(view_change.error());
