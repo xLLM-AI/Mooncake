@@ -900,12 +900,20 @@ bool TransferEngineOperationState::is_completed() {
 void TransferEngineOperationState::check_task_status() {
     if (buffer_) {
         if (std::chrono::steady_clock::now() >= deadline_) {
+            LOG_EVERY_N(WARNING, 32)
+                << "PREFILL_DIAG event=store_owned_deadline"
+                << " tasks=" << batch_size_
+                << " elapsed_ms=" << getCurrentTimeInMilli() - start_ts_
+                << " borrowed_read_copyback=false";
             set_result_internal(ErrorCode::TRANSFER_FAIL);
             return;
         }
         TransferStatus status{};
         const auto queried = engine_.getBatchTransferStatus(batch_id_, status);
         if (!queried.ok()) {
+            LOG_EVERY_N(WARNING, 32)
+                << "PREFILL_DIAG event=store_status_query_error"
+                << " tasks=" << batch_size_ << " code=" << queried.code();
             set_result_internal(ErrorCode::TRANSFER_FAIL);
             return;
         }
@@ -1924,8 +1932,10 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             handle = store_buffer_allocator_->allocate(bytes);
         }
         if (!handle) {
-            LOG(WARNING)
-                << "Store staging capacity exhausted; rejecting transfer";
+            LOG(WARNING) << "PREFILL_DIAG event=store_staging_exhausted"
+                         << " requested_bytes=" << bytes
+                         << " capacity_bytes=" << storeStagingCapacityBytes()
+                         << " tasks=" << batch_size;
             return std::nullopt;
         }
         buffer = std::make_shared<StoreTransferBuffer>(std::move(*handle));
