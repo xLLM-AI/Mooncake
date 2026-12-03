@@ -2037,12 +2037,37 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             throw;
         }
         if (buffer) engine_.retainStoreBatchBuffer(batch_id, buffer);
+        bool first_rdma = false;
+        bool read = false;
+        if (buffer &&
+            rdma_host_buffer_staging_.load(std::memory_order_relaxed)) {
+            static std::atomic<bool> rdma_read_seen{false};
+            static std::atomic<bool> rdma_write_seen{false};
+            read = requests.front().opcode == TransferRequest::READ;
+            auto& seen = read ? rdma_read_seen : rdma_write_seen;
+            first_rdma = !seen.load(std::memory_order_relaxed) &&
+                         !seen.exchange(true, std::memory_order_relaxed);
+        }
+        const auto submit_start = first_rdma
+                                      ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+        LOG_IF(INFO, first_rdma)
+            << "PREFILL_DIAG event=store_rdma_submit_begin endpoint="
+            << local_endpoint_ << " op=" << (read ? "read" : "write")
+            << " tasks=" << batch_size;
         try {
             s = engine_.submitTransfer(batch_id, requests);
         } catch (...) {
             LOG(ERROR) << "Store transfer submission threw; retiring batch";
             return std::nullopt;
         }
+        LOG_IF(INFO, first_rdma)
+            << "PREFILL_DIAG event=store_rdma_submit_return endpoint="
+            << local_endpoint_ << " op=" << (read ? "read" : "write")
+            << " status=" << s.code() << " elapsed_us="
+            << std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - submit_start)
+                   .count();
         if (!s.ok()) {
             LOG(ERROR) << "Failed to submit all transfers, error code is "
                        << s.code();
