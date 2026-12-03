@@ -723,6 +723,8 @@ class TransferSubmitter {
     const std::string local_endpoint_;
     std::mutex store_buffer_mutex_;
     std::shared_ptr<ClientBufferAllocator> store_buffer_allocator_;
+    // Requires store_buffer_mutex_.
+    bool initializeStoreBufferAllocatorLocked(size_t capacity);
     bool store_buffer_registration_failed_ = false;
     std::atomic<bool> rdma_host_buffer_staging_{false};
     std::unique_ptr<MemcpyWorkerPool> memcpy_pool_;

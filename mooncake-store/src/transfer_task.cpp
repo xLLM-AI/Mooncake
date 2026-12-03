@@ -1872,7 +1872,44 @@ bool TransferSubmitter::usesOwnedStoreTransfers() const {
 
 bool TransferSubmitter::enableClassicRdmaHostBufferStaging() {
     if (tent_engine_ || !engine_.getTransport("rdma")) return false;
+    std::lock_guard lock(store_buffer_mutex_);
+    if (rdma_host_buffer_staging_.load(std::memory_order_relaxed)) return true;
+    const size_t capacity = storeStagingCapacityBytes();
+    const auto start = std::chrono::steady_clock::now();
+    LOG(INFO) << "PREFILL_DIAG event=store_staging_init_begin endpoint="
+              << local_endpoint_ << " capacity_bytes=" << capacity;
+    const bool ready = initializeStoreBufferAllocatorLocked(capacity);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    LOG_IF(ERROR, !ready)
+        << "PREFILL_DIAG event=store_staging_init_failed endpoint="
+        << local_endpoint_ << " elapsed_ms=" << elapsed.count();
+    if (!ready) return false;
     rdma_host_buffer_staging_.store(true, std::memory_order_relaxed);
+    LOG(INFO) << "PREFILL_DIAG event=store_staging_init_ready endpoint="
+              << local_endpoint_ << " elapsed_ms=" << elapsed.count();
+    return true;
+}
+
+bool TransferSubmitter::initializeStoreBufferAllocatorLocked(size_t capacity) {
+    if (store_buffer_allocator_) return true;
+    if (store_buffer_registration_failed_) return false;
+    std::shared_ptr<ClientBufferAllocator> allocator;
+    try {
+        allocator = ClientBufferAllocator::create(
+            capacity, engine_.getTransport("ascend") ? "ascend" : "tcp");
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    // A failed registration can leave partially installed transport state.
+    // Keep the backing alive until transfer engine teardown in that case too.
+    engine_.retainStoreBufferBacking(allocator);
+    if (engine_.registerLocalMemory(allocator->getBase(), capacity, "cpu:0",
+                                    false, false) != 0) {
+        store_buffer_registration_failed_ = true;
+        return false;
+    }
+    store_buffer_allocator_ = std::move(allocator);
     return true;
 }
 
@@ -1905,29 +1942,19 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         std::optional<BufferHandle> handle;
         {
             std::lock_guard lock(store_buffer_mutex_);
-            if (store_buffer_registration_failed_) return std::nullopt;
+            if (std::chrono::steady_clock::now() >= deadline)
+                return std::nullopt;
             if (!store_buffer_allocator_) {
-                // One registered pool per submitter both bounds quarantine
-                // and avoids repeated registration on the fast path.
+                // An opted-in RNIC client must already have a pool. Keep the
+                // old lazy initialization only for classic TCP/Ascend clients.
+                if (rdma_host_buffer_staging_.load(std::memory_order_relaxed))
+                    return std::nullopt;
                 const size_t capacity = storeStagingCapacityBytes();
-                if (bytes > capacity) return std::nullopt;
-                std::shared_ptr<ClientBufferAllocator> allocator;
-                try {
-                    allocator = ClientBufferAllocator::create(
-                        capacity,
-                        engine_.getTransport("ascend") ? "ascend" : "tcp");
-                } catch (const std::bad_alloc&) {
+                if (bytes > capacity ||
+                    !initializeStoreBufferAllocatorLocked(capacity))
                     return std::nullopt;
-                }
-                // Even a failed registration can have partially installed
-                // state in a transport. Never free the backing before teardown.
-                engine_.retainStoreBufferBacking(allocator);
-                if (engine_.registerLocalMemory(allocator->getBase(), capacity,
-                                                "cpu:0", false, false) != 0) {
-                    store_buffer_registration_failed_ = true;
+                if (std::chrono::steady_clock::now() >= deadline)
                     return std::nullopt;
-                }
-                store_buffer_allocator_ = std::move(allocator);
             }
             handle = store_buffer_allocator_->allocate(bytes);
         }
@@ -1939,7 +1966,9 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             return std::nullopt;
         }
         buffer = std::make_shared<StoreTransferBuffer>(std::move(*handle));
-        if (!buffer->Prepare(requests)) return std::nullopt;
+        if (!buffer->Prepare(requests) ||
+            std::chrono::steady_clock::now() >= deadline)
+            return std::nullopt;
     }
 
 #ifdef USE_TENT
