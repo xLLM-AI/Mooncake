@@ -129,8 +129,9 @@ class RealClient : public PyClient {
             const ReplicateConfig &config = ReplicateConfig{});
 
     // Opt-in for classic RNIC clients whose Store slices are all CPU memory.
-    // Call before issuing I/O. This owns local staging only; it does not
-    // confirm that a posted remote RDMA operation has stopped at timeout.
+    // Pre-registers the staging pool; false means the requested protection
+    // is unavailable. Call before issuing I/O. This owns local staging only;
+    // it does not confirm that posted remote I/O has stopped at timeout.
     bool enable_classic_rdma_host_buffer_staging();
 
     int register_buffer(void *buffer, size_t size);

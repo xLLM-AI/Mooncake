@@ -31,6 +31,11 @@ class TransferSubmitterTestPeer {
                                  std::function<void(BatchID)> fn) {
         submitter.before_store_state_for_test_ = std::move(fn);
     }
+
+    static const ClientBufferAllocator* StorePool(
+        const TransferSubmitter& submitter) {
+        return submitter.store_buffer_allocator_.get();
+    }
 };
 
 // Test fixture for TransferTask tests
@@ -532,6 +537,7 @@ TEST_F(TransferTaskTest, OwnedStoreGetAndPutRespectAdmissionDeadline) {
     std::shared_ptr<StorageBackend> backend;
     TransferSubmitter submitter(client, backend, client.getLocalIpAndPort());
     ASSERT_TRUE(submitter.usesOwnedStoreTransfers());
+    EXPECT_FALSE(submitter.enableClassicRdmaHostBufferStaging());
     for (auto op : {TransferRequest::READ, TransferRequest::WRITE}) {
         auto expired = submitter.submit(replica, slices, op, nullptr, 0,
                                         TransferIntent::kUnspecified,
@@ -616,7 +622,13 @@ TEST_F(TransferTaskTest, ClassicRdmaHostStagingIsOptIn) {
     EXPECT_FALSE(normal.usesOwnedStoreBuffers());
     EXPECT_FALSE(normal.usesOwnedStoreTransfers());
     EXPECT_FALSE(submitter.usesOwnedStoreBuffers());
+    EXPECT_EQ(TransferSubmitterTestPeer::StorePool(submitter), nullptr);
     ASSERT_TRUE(submitter.enableClassicRdmaHostBufferStaging());
+    const auto* registered_pool =
+        TransferSubmitterTestPeer::StorePool(submitter);
+    ASSERT_NE(registered_pool, nullptr);
+    ASSERT_TRUE(submitter.enableClassicRdmaHostBufferStaging());
+    EXPECT_EQ(TransferSubmitterTestPeer::StorePool(submitter), registered_pool);
     EXPECT_TRUE(submitter.usesOwnedStoreBuffers());
     // Staging owns the caller's CPU memory, not the remote descriptor lease.
     EXPECT_FALSE(submitter.usesOwnedStoreTransfers());
