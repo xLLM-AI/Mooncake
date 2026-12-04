@@ -17,6 +17,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <cerrno>
@@ -37,6 +38,7 @@
 #include "common.h"
 #include "config.h"
 #include "transport/rdma_transport/rdma_gid_probe.h"
+#include "transport/rdma_transport/store_rdma_diagnostic.h"
 
 namespace mooncake {
 constexpr uint8_t kMaxHopLimit = 16;
@@ -1423,7 +1425,35 @@ int RdmaEndPoint::submitPostSend(
         // Register before ringing the doorbell. A fast completion may otherwise
         // be polled before the diagnostic registry sees the slice.
         context_.trackPostedSlices(slice_list, start, wr_count);
+        std::array<int, 2> traced_wr{-1, -1};
+        if (storeRdmaDiagnosticEnabled()) {
+            for (int i = 0; i < wr_count; ++i) {
+                const auto *task = slice_list[start + i]->task.load();
+                if (!task || !task->batch_id) continue;
+                auto &batch = Transport::toBatchDesc(task->batch_id);
+                const auto id = batch.store_rdma_trace_id;
+                if (id == 0 || id > traced_wr.size() ||
+                    batch.store_rdma_post_logged.exchange(
+                        true, std::memory_order_relaxed))
+                    continue;
+                traced_wr[id - 1] = i;
+                LOG(INFO)
+                    << "PREFILL_DIAG event=store_rnic_post_begin trace_id="
+                    << id << " wrs=" << wr_count << " wr_index=" << i
+                    << " nic=" << context_.deviceName();
+            }
+        }
         int rc = ibv_post_send(qp_list_[qp_index], wr_list.data(), &bad_wr);
+        // Capture the accepted prefix before error recovery mutates bad_wr.
+        const auto accepted =
+            rc ? (bad_wr ? bad_wr - wr_list.data() : 0) : wr_count;
+        for (size_t i = 0; i < traced_wr.size(); ++i) {
+            if (traced_wr[i] < 0) continue;
+            LOG(INFO) << "PREFILL_DIAG event=store_rnic_post_return trace_id="
+                      << i + 1 << " rc=" << rc
+                      << " first_wr_accepted=" << (traced_wr[i] < accepted)
+                      << " accepted_wrs=" << accepted;
+        }
         size_t posted = static_cast<size_t>(wr_count);
         if (rc) {
             LOG(ERROR) << "Failed to ibv_post_send: " << strerror(rc);
