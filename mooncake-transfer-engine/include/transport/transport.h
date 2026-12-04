@@ -638,6 +638,11 @@ class Transport {
         std::vector<std::shared_ptr<std::vector<TransferRequest>>> requests;
         std::shared_ptr<void> store_buffer_owner;
         bool store_buffer_unconfirmed = false;
+        // Set before dispatch for the first opted-in Store read and write.
+        uint64_t store_rdma_trace_id = 0;
+        std::atomic<bool> store_rdma_post_logged{false};
+        std::atomic<bool> store_rdma_cqe_logged{false};
+        std::atomic<bool> store_rdma_error_cqe_logged{false};
 
         // Track batch progress and notifies waiters
         std::atomic<bool> has_failure{false};

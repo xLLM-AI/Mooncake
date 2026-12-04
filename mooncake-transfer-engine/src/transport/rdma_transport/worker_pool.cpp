@@ -37,6 +37,7 @@
 #include "transport/rdma_transport/rdma_context.h"
 #include "transport/rdma_transport/rdma_endpoint.h"
 #include "transport/rdma_transport/rdma_transport.h"
+#include "transport/rdma_transport/store_rdma_diagnostic.h"
 
 // Experimental: Per-thread SegmentDesc & EndPoint Caches
 // #define CONFIG_CACHE_SEGMENT_DESC
@@ -1090,6 +1091,7 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
     if (nr_poll == 0) return 0;
 
     int wr_retired = 0;
+    const bool trace_store_rdma = storeRdmaDiagnosticEnabled();
     const bool use_fifo = globalConfig().rdma_signal_interval > 1;
     std::vector<Transport::Slice *> drained;
     for (int i = 0; i < nr_poll; ++i) {
@@ -1109,6 +1111,25 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
             if (completed->rdma.qp_depth)
                 completed->rdma.qp_depth->fetch_sub(1,
                                                     std::memory_order_acq_rel);
+        }
+        // Observe the actual CQE, not synthetic completions for preceding
+        // unsignaled WRs. A single CQE is not whole-batch retirement.
+        if (trace_store_rdma) {
+            const auto *task = completed->task.load();
+            if (task && task->batch_id) {
+                auto &batch = Transport::toBatchDesc(task->batch_id);
+                const auto id = batch.store_rdma_trace_id;
+                const bool failed = wc[i].status != IBV_WC_SUCCESS;
+                auto &logged = failed ? batch.store_rdma_error_cqe_logged
+                                      : batch.store_rdma_cqe_logged;
+                if (id && !logged.exchange(true, std::memory_order_relaxed)) {
+                    LOG(INFO)
+                        << "PREFILL_DIAG event=store_rnic_cqe"
+                        << " trace_id=" << id << " status=" << wc[i].status
+                        << " vendor_err=" << (failed ? wc[i].vendor_err : 0)
+                        << " nic=" << context_.deviceName();
+                }
+            }
         }
         wr_retired += static_cast<int>(drained.size());
         if (globalConfig().track_rdma_posted_slices) {

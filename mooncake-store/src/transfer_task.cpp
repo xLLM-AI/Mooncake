@@ -21,6 +21,7 @@
 #include "device/accelerator_registry.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
+#include "transport/rdma_transport/store_rdma_diagnostic.h"
 #ifdef USE_TENT
 #include "tent/transfer_engine.h"
 #endif
@@ -2048,13 +2049,18 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             first_rdma = !seen.load(std::memory_order_relaxed) &&
                          !seen.exchange(true, std::memory_order_relaxed);
         }
+        // 1 = first read, 2 = first write, scoped to this PID. Unlike BatchID,
+        // this trace ID does not expose a pointer value in logs.
+        if (first_rdma && storeRdmaDiagnosticEnabled()) {
+            Transport::toBatchDesc(batch_id).store_rdma_trace_id = read ? 1 : 2;
+        }
         const auto submit_start = first_rdma
                                       ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
         LOG_IF(INFO, first_rdma)
             << "PREFILL_DIAG event=store_rdma_submit_begin endpoint="
             << local_endpoint_ << " op=" << (read ? "read" : "write")
-            << " tasks=" << batch_size;
+            << " tasks=" << batch_size << " trace_id=" << (read ? 1 : 2);
         try {
             s = engine_.submitTransfer(batch_id, requests);
         } catch (...) {
@@ -2064,7 +2070,8 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         LOG_IF(INFO, first_rdma)
             << "PREFILL_DIAG event=store_rdma_submit_return endpoint="
             << local_endpoint_ << " op=" << (read ? "read" : "write")
-            << " status=" << s.code() << " elapsed_us="
+            << " trace_id=" << (read ? 1 : 2) << " status=" << s.code()
+            << " elapsed_us="
             << std::chrono::duration_cast<std::chrono::microseconds>(
                    std::chrono::steady_clock::now() - submit_start)
                    .count();
