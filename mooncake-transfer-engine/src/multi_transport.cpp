@@ -13,9 +13,12 @@
 // limitations under the License.
 
 #include "multi_transport.h"
+
+#include <optional>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cerrno>
 #include <sstream>
 #include <string>
 
@@ -94,7 +97,19 @@
 namespace mooncake {
 MultiTransport::MultiTransport(std::shared_ptr<TransferMetadata> metadata,
                                std::string& local_server_name)
-    : metadata_(metadata), local_server_name_(local_server_name) {}
+    : metadata_(metadata), local_server_name_(local_server_name) {
+    if (const char* value = std::getenv("MC_DEFER_CLEANUP_TIMEOUT")) {
+        char* end = nullptr;
+        errno = 0;
+        const long seconds = std::strtol(value, &end, 10);
+        if (errno == 0 && end != value && *end == '\0' && seconds > 0 &&
+            seconds <= 86400) {
+            deferred_cleanup_timeout_ = std::chrono::seconds(seconds);
+        } else {
+            LOG(WARNING) << "Invalid MC_DEFER_CLEANUP_TIMEOUT; using 120s";
+        }
+    }
+}
 
 MultiTransport::~MultiTransport() {
     {
@@ -105,20 +120,61 @@ MultiTransport::~MultiTransport() {
     if (deferred_cleanup_thread_.joinable()) {
         deferred_cleanup_thread_.join();
     }
+    transport_map_.clear();
+    // At transport shutdown we can drop the remaining Store owners, including
+    // batches with no terminal publication. Leave other callers' policy alone.
+    for (auto& [_, owner] : batch_owners_) {
+        if (owner->store_buffer_owner)
+            owner->cleanup_expired.store(true, std::memory_order_release);
+    }
 }
 
 MultiTransport::BatchID MultiTransport::allocateBatchID(size_t batch_size) {
-    auto batch_desc = new BatchDesc();
-    if (!batch_desc) return ERR_MEMORY;
-    batch_desc->id = BatchID(batch_desc);
-    batch_desc->batch_size = batch_size;
-    batch_desc->task_list.reserve(batch_size);
-    batch_desc->context = NULL;
+    return allocateBatchID(batch_size, nullptr);
+}
+
+MultiTransport::BatchID MultiTransport::allocateBatchID(
+    size_t batch_size, std::shared_ptr<TransferCancellation> cancellation) {
+    // Linearize allocation against cancellation without a stale BatchID
+    // callback. The descriptor retains the same gate through queued execution.
+    if (cancellation && cancellation->isCancelled())
+        return static_cast<BatchID>(-1);
+    // Allocation is admitted at the check above. Do not hold the operation
+    // mutex while publishing the ID under the cleanup mutex; submissions and
+    // physical I/O still check the same cancellation gate independently.
+    // Keep the original teardown policy for batches never handed back by
+    // their caller; only explicit cleanup is allowed to delete their metadata.
+    auto owner =
+        std::shared_ptr<BatchDesc>(new BatchDesc(), [](BatchDesc* desc) {
+            if (desc->cleanup_expired.load(std::memory_order_acquire))
+                delete desc;
+        });
+    auto* batch_desc = owner.get();
+    batch_desc->cleanup_owner = owner;
+    batch_desc->cancellation = std::move(cancellation);
+    try {
+        batch_desc->id = BatchID(batch_desc);
+        batch_desc->batch_size = batch_size;
+        batch_desc->task_list.reserve(batch_size);
+        batch_desc->context = nullptr;
+        std::lock_guard<std::mutex> guard(deferred_cleanup_mutex_);
 #ifdef CONFIG_USE_BATCH_DESC_SET
-    batch_desc_lock_.lock();
-    batch_desc_set_[batch_desc->id] = batch_desc;
-    batch_desc_lock_.unlock();
+        std::lock_guard guard_set(batch_desc_lock_);
+        batch_desc_set_.emplace(batch_desc->id, owner);
+        try {
+            batch_owners_.emplace(batch_desc->id, owner);
+        } catch (...) {
+            batch_desc_set_.erase(batch_desc->id);
+            throw;
+        }
+#else
+        batch_owners_.emplace(batch_desc->id, owner);
 #endif
+    } catch (...) {
+        // No submission exists yet. Reclaim the unpublished descriptor.
+        batch_desc->cleanup_expired.store(true, std::memory_order_release);
+        throw;
+    }
     return batch_desc->id;
 }
 
@@ -126,6 +182,7 @@ Transport::DeferredCleanupStats MultiTransport::collectDeferredCleanupStats(
     std::chrono::steady_clock::time_point now) const {
     Transport::DeferredCleanupStats stats;
     stats.pending_batches = deferred_cleanup_batches_.size();
+    stats.forced_cleanup_batches = forced_cleanup_batches_;
     for (const auto& [id, entry] : deferred_cleanup_batches_) {
         const bool has_query_error = std::any_of(
             entry.task_query_states.begin(), entry.task_query_states.end(),
@@ -163,12 +220,16 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
             "BatchID is invalid because cleanup has already been deferred");
     }
 
+    // Store's admission gate also covers TCP lanes. Close it before handing
+    // back the descriptor, but do not claim already admitted I/O retired.
+    auto& desc = Transport::toBatchDesc(batch_id);
+    desc.io_admission_closed.store(true, std::memory_order_release);
+    if (desc.store_buffer_owner && desc.cancellation)
+        desc.cancellation->cancel();
     Status status = tryFreeBatchID(batch_id, before_delete);
-    if (!status.IsBatchBusy()) {
-        return status;
-    }
-
-    deferred_cleanup_batches_.emplace(batch_id, before_delete);
+    if (status.ok()) return status;
+    // Cleanup-query failures do not abandon the batch. The reaper owns
+    // retries and the configured expiry just as it does for BatchBusy.
     if (!deferred_cleanup_thread_.joinable()) {
         // Start the cleanup worker lazily after taking ownership of a busy
         // batch. BatchCleanupDeferred tells callers that in-flight transport
@@ -176,11 +237,19 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
         deferred_cleanup_thread_ =
             std::thread(&MultiTransport::deferredCleanupLoop, this);
     }
-    deferred_cleanup_cv_.notify_one();
-    LOG(WARNING) << "Batch " << batch_id
-                 << " is still busy; cleanup has been deferred";
-    return Status::BatchCleanupDeferred(
+    // Construct the result before publishing reaper ownership. In particular,
+    // a thread creation failure above cannot leave a silently queued batch.
+    Status deferred = Status::BatchCleanupDeferred(
         "BatchID is invalid because cleanup has been deferred");
+    deferred_cleanup_batches_.emplace(batch_id, before_delete);
+    deferred_cleanup_cv_.notify_one();
+    LOG_EVERY_N(WARNING, 64)
+        << "PREFILL_DIAG event=te_reap_queued"
+        << " pending_batches=" << deferred_cleanup_batches_.size()
+        << " owns_store_buffer=" << static_cast<bool>(desc.store_buffer_owner)
+        << " initial_status=" << status.code()
+        << " force_after_s=" << deferred_cleanup_timeout_.count();
+    return deferred;
 }
 
 Status MultiTransport::tryFreeBatchID(
@@ -190,6 +259,8 @@ Status MultiTransport::tryFreeBatchID(
     bool busy = false;
     for (size_t task_id = 0; task_id < batch_desc.task_list.size(); ++task_id) {
         auto& task = batch_desc.task_list[task_id];
+        const bool needs_retirement_query =
+            task.transport_ && task.transport_->requiresBufferRetirementQuery();
         bool has_query_state = false;
         if (cleanup_entry) {
             auto state = cleanup_entry->task_query_states.find(task_id);
@@ -202,7 +273,7 @@ Status MultiTransport::tryFreeBatchID(
                 // do not assume their failure publication ends I/O access.
                 if (__atomic_load_n(&task.completion_published,
                                     __ATOMIC_ACQUIRE) &&
-                    task.transport_ &&
+                    !needs_retirement_query && task.transport_ &&
                     task.transport_->supportsBatchCompletionCounter()) {
                     __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
                     cleanup_entry->task_query_states.erase(state);
@@ -219,9 +290,37 @@ Status MultiTransport::tryFreeBatchID(
                 }
             }
         }
-        if (!has_query_state &&
-            (__atomic_load_n(&task.is_finished, __ATOMIC_ACQUIRE) ||
-             __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE) == 0)) {
+        if (batch_desc.store_buffer_owner) {
+            // is_finished is a software completion flag; Ascend TIMEOUT can
+            // set it while the device still accesses the staging allocation.
+            if (__atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE) == 0)
+                continue;
+            TransferStatus store_status{};
+            const auto queried =
+                getTransferStatus(batch_id, task_id, store_status);
+            if (!queried.ok()) {
+                busy = true;
+                continue;
+            }
+            if (store_status.s == TransferStatusEnum::TIMEOUT) {
+                if (__atomic_load_n(&task.success_slice_count,
+                                    __ATOMIC_ACQUIRE) +
+                        __atomic_load_n(&task.failed_slice_count,
+                                        __ATOMIC_ACQUIRE) ==
+                    __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE)) {
+                    batch_desc.store_buffer_unconfirmed = true;
+                    continue;
+                }
+                busy = true;
+            } else if (store_status.s != TransferStatusEnum::COMPLETED &&
+                       store_status.s != TransferStatusEnum::FAILED) {
+                busy = true;
+            }
+            continue;
+        }
+        if (__atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE) == 0 ||
+            (!needs_retirement_query && !has_query_state &&
+             __atomic_load_n(&task.is_finished, __ATOMIC_ACQUIRE))) {
             __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
             if (metricsEnabled()) {
                 recordFinishedTask(task);
@@ -245,7 +344,7 @@ Status MultiTransport::tryFreeBatchID(
             state.last_error = queried;
             state.completion_only =
                 (queried.IsInvalidArgument() || queried.IsNotImplemented()) &&
-                task.transport_ &&
+                !needs_retirement_query && task.transport_ &&
                 task.transport_->supportsBatchCompletionCounter();
             state.next_poll =
                 std::chrono::steady_clock::now() + state.retry_delay;
@@ -292,15 +391,75 @@ Status MultiTransport::tryFreeBatchID(
         return Status::BatchBusy(
             "BatchID cannot be freed until completion callbacks are quiescent");
     }
+    // Keep the descriptor (and its mutex) alive until after unlock.
+    auto io_owner = batch_desc.cleanup_owner.lock();
+    std::unique_lock<std::shared_mutex> io_lock;
+    if (io_owner) {
+        io_lock = std::unique_lock<std::shared_mutex>(
+            batch_desc.io_admission_mutex, std::try_to_lock);
+        if (!io_lock.owns_lock()) {
+            return Status::BatchBusy("BatchID has an admitted I/O invocation");
+        }
+    }
     if (before_delete) {
         before_delete();
     }
-    delete &batch_desc;
-#ifdef CONFIG_USE_BATCH_DESC_SET
-    RWSpinlock::WriteGuard guard(batch_desc_lock_);
-    batch_desc_set_.erase(batch_id);
-#endif
+    if (batch_desc.store_buffer_unconfirmed) {
+        unconfirmed_store_buffers_.push_back(
+            std::move(batch_desc.store_buffer_owner));
+        LOG(ERROR) << "Store batch " << batch_id
+                   << " retired in software only; quarantining staging";
+    }
+    deleteBatchID(batch_id);
     return Status::OK();
+}
+
+void MultiTransport::deleteBatchID(BatchID batch_id) {
+    auto& desc = Transport::toBatchDesc(batch_id);
+    desc.cleanup_expired.store(true, std::memory_order_release);
+#ifdef CONFIG_USE_BATCH_DESC_SET
+    {
+        RWSpinlock::WriteGuard guard(batch_desc_lock_);
+        batch_desc_set_.erase(batch_id);
+    }
+#endif
+    if (batch_owners_.erase(batch_id) == 0) delete &desc;
+}
+
+bool MultiTransport::forceFreeBatchID(
+    BatchID batch_id, const std::function<void()>& before_delete) {
+    auto& desc = Transport::toBatchDesc(batch_id);
+    for (const auto& task : desc.task_list) {
+        if (task.slice_list.empty()) continue;
+        for (const auto* slice : task.slice_list) {
+            // Only dispatchers with independent slice work ownership may
+            // revoke a batch. Currently initialized by AscendDirect; do not
+            // extend this policy to unprotected backend callbacks.
+            if (!slice->work_references ||
+                slice->callback_batch_owner.lock().get() != &desc)
+                return false;
+        }
+    }
+    desc.io_admission_closed.store(true, std::memory_order_release);
+    auto io_owner = desc.cleanup_owner.lock();
+    if (!io_owner) return false;
+    std::unique_lock<std::shared_mutex> io_lock(desc.io_admission_mutex,
+                                                std::try_to_lock);
+    // Do not block the global reaper behind an active vendor invocation.
+    // Closed admission prevents queued work from extending this wait.
+    if (!io_lock.owns_lock()) return false;
+    LOG(ERROR) << "Deferred batch cleanup deadline expired; revoking batch="
+               << batch_id
+               << ", timeout_s=" << deferred_cleanup_timeout_.count()
+               << "; late callbacks retain their own slices; expiry is not "
+                  "hardware cancellation";
+    if (before_delete) before_delete();
+    if (desc.store_buffer_owner)
+        unconfirmed_store_buffers_.push_back(
+            std::move(desc.store_buffer_owner));
+    deleteBatchID(batch_id);
+    ++forced_cleanup_batches_;
+    return true;
 }
 
 void MultiTransport::deferredCleanupLoop() {
@@ -320,9 +479,24 @@ void MultiTransport::deferredCleanupLoop() {
         }
         for (auto it = deferred_cleanup_batches_.begin();
              it != deferred_cleanup_batches_.end();) {
+            if (std::chrono::steady_clock::now() - it->second.enqueued_at >=
+                    deferred_cleanup_timeout_ &&
+                forceFreeBatchID(it->first, it->second.before_delete)) {
+                it = deferred_cleanup_batches_.erase(it);
+                continue;
+            }
             const Status status = tryFreeBatchID(
                 it->first, it->second.before_delete, &it->second);
             if (status.ok()) {
+                LOG_EVERY_N(INFO, 128)
+                    << "PREFILL_DIAG event=te_reap_retired"
+                    << " age_ms="
+                    << std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() -
+                           it->second.enqueued_at)
+                           .count()
+                    << " pending_before_erase="
+                    << deferred_cleanup_batches_.size();
                 it = deferred_cleanup_batches_.erase(it);
                 continue;
             }
@@ -464,6 +638,9 @@ Status MultiTransport::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries,
     std::vector<size_t>* task_sizes) {
     auto& batch_desc = *((BatchDesc*)(batch_id));
+    if (batch_desc.cancellation && batch_desc.cancellation->isCancelled()) {
+        return Status::Context("Transfer operation cancelled");
+    }
     if (!task_sizes &&
         batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
         return Status::TooManyRequests(
@@ -485,6 +662,9 @@ Status MultiTransport::submitTransfer(
     batch_desc.is_finished.store(false, std::memory_order_relaxed);
     batch_desc.finished_transfer_bytes.store(0, std::memory_order_relaxed);
 
+    auto owned_entries =
+        std::make_shared<std::vector<TransferRequest>>(entries);
+    batch_desc.requests.push_back(owned_entries);
     task_list.reserve(task_list.size() + entries.size());
     std::unordered_map<Transport*, std::vector<Transport::TransferTask*> >
         submit_tasks;
@@ -503,11 +683,7 @@ Status MultiTransport::submitTransfer(
         auto& task = task_list.emplace_back();
         task.batch_id = batch_id;
         task.transport_ = transports[i];
-#ifdef USE_ASCEND_HETEROGENEOUS
-        task.request = const_cast<Transport::TransferRequest*>(&entries[i]);
-#else
-        task.request = &entries[i];
-#endif
+        task.request = &owned_entries->at(i);
         task.request_count = count;
         if (transports[i]->supportsBatchCompletionCounter())
             Transport::Slice::unsealTaskSubmission(&task);
@@ -520,20 +696,29 @@ Status MultiTransport::submitTransfer(
         i += count;
     }
     if (task_sizes) batch_desc.batch_size = task_list.size();
-    Status overall_status = Status::OK();
-    for (auto& entry : submit_tasks) {
-        auto status = entry.first->submitTransferTask(entry.second);
-        for (auto* task : entry.second) {
+    const auto seal_tasks = [](const auto& tasks) {
+        for (auto* task : tasks) {
             if ((__atomic_load_n(&task->completion_state, __ATOMIC_RELAXED) &
                  Transport::Slice::kCompletionSealBit) == 0)
                 Transport::Slice::sealTaskSubmission(task);
         }
-        if (!status.ok()) {
-            batch_desc.counter_eligible = false;
-            // LOG(ERROR) << "Failed to submit transfer task to "
-            //            << entry.first->getName();
-            overall_status = status;
+    };
+    Status overall_status = Status::OK();
+    try {
+        for (auto& [transport, tasks] : submit_tasks) {
+            auto status = transport->submitTransferTask(tasks);
+            seal_tasks(tasks);
+            if (!status.ok()) {
+                batch_desc.counter_eligible = false;
+                overall_status = status;
+            }
         }
+    } catch (...) {
+        // Dispatch may already have installed slices and callbacks. Seal
+        // construction even on an exception so late completions can publish.
+        batch_desc.counter_eligible = false;
+        for (auto& entry : submit_tasks) seal_tasks(entry.second);
+        throw;
     }
     return overall_status;
 }
@@ -568,6 +753,10 @@ Status MultiTransport::mp_submitTransfer(
     batch_desc.is_finished.store(false, std::memory_order_relaxed);
     batch_desc.finished_transfer_bytes.store(0, std::memory_order_relaxed);
     size_t task_id = batch_desc.task_list.size();
+    const size_t first_task_id = task_id;
+    auto owned_entries =
+        std::make_shared<std::vector<TransferRequest>>(entries);
+    batch_desc.requests.push_back(owned_entries);
     batch_desc.task_list.resize(task_id + entries.size());
 
     std::unordered_map<Transport*, std::vector<Transport::TransferTask*> >
@@ -580,11 +769,7 @@ Status MultiTransport::mp_submitTransfer(
         auto& task = batch_desc.task_list[task_id];
         task.batch_id = batch_id;
         task.transport_ = transport;
-#ifdef USE_ASCEND_HETEROGENEOUS
-        task.request = const_cast<Transport::TransferRequest*>(&request);
-#else
-        task.request = &request;
-#endif
+        task.request = &owned_entries->at(task_id - first_task_id);
         if (transport->supportsBatchCompletionCounter())
             Transport::Slice::unsealTaskSubmission(&task);
         recordTaskStart(task, request);
@@ -643,8 +828,14 @@ Status MultiTransport::getTransferStatus(BatchID batch_id, size_t task_id,
     // slice statuses (and therefore success/failed_slice_count)
     // would never be updated.
     if (task.transport_) {
-        auto ret =
-            task.transport_->getTransferStatus(batch_id, task_id, status);
+        Status ret;
+        try {
+            ret = task.transport_->getTransferStatus(batch_id, task_id, status);
+        } catch (...) {
+            // Observation failure must not unwind the deferred reaper or
+            // transfer ownership back to a caller with a stale handle.
+            return Status::Context("Transport status query threw");
+        }
         if (!ret.ok()) return ret;
 
         // Apply timeout check on top of the transport result.
@@ -753,38 +944,37 @@ Status MultiTransport::getBatchTransferStatus(BatchID batch_id,
 
     size_t success_count = 0;
     bool any_failed = false;
+    bool any_timeout = false;
+    Status first_query_error = Status::OK();
     for (size_t task_id = 0; task_id < task_count; task_id++) {
-        // Once a failure is seen, the walk continues only to record metrics
-        // for tasks that finished later. Tasks already recorded have nothing
-        // left to report, so skip the transport query for them.
-#ifdef WITH_METRICS
-        if (any_failed &&
-            __atomic_load_n(
-                &batch_desc.task_list[task_id].export_metrics_recorded,
-                __ATOMIC_ACQUIRE))
-            continue;
-#endif
-        TransferStatus task_status;
+        // Visit every task on failure too: a clean FAILED task must not mask
+        // a sibling's unconfirmed TIMEOUT, even if its metrics were recorded.
+        TransferStatus task_status{};
         auto ret = getTransferStatus(batch_id, task_id, task_status);
-
         if (!ret.ok()) {
-            status.s = Transport::TransferStatusEnum::FAILED;
-            return Status::OK();
+            if (first_query_error.ok()) first_query_error = ret;
+            continue;
         }
-
         if (task_status.s == Transport::TransferStatusEnum::COMPLETED) {
             status.transferred_bytes += task_status.transferred_bytes;
             success_count++;
-        } else if (task_status.s == Transport::TransferStatusEnum::FAILED ||
-                   task_status.s == Transport::TransferStatusEnum::TIMEOUT) {
+        } else if (task_status.s == Transport::TransferStatusEnum::TIMEOUT) {
+            any_timeout = true;
+        } else if (task_status.s == Transport::TransferStatusEnum::FAILED) {
             any_failed = true;
-            // With metrics, keep going so every finished task is recorded.
-            if (!metricsEnabled()) break;
         }
     }
-    if (any_failed) {
-        status.s = Transport::TransferStatusEnum::FAILED;
+    if (any_timeout || any_failed) {
+        status.s = any_timeout ? Transport::TransferStatusEnum::TIMEOUT
+                               : Transport::TransferStatusEnum::FAILED;
         return Status::OK();
+    }
+
+    if (!first_query_error.ok()) {
+        // An observation failure is not a hardware FAILED result. Keep the
+        // batch uncached and return the error so callers can retry safely.
+        status.s = Transport::TransferStatusEnum::WAITING;
+        return first_query_error;
     }
 
     status.s = (success_count == task_count)

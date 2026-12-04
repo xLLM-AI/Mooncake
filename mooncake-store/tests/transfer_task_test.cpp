@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -23,6 +24,19 @@
 #endif
 
 namespace mooncake {
+
+class TransferSubmitterTestPeer {
+   public:
+    static void BeforeStoreState(TransferSubmitter& submitter,
+                                 std::function<void(BatchID)> fn) {
+        submitter.before_store_state_for_test_ = std::move(fn);
+    }
+
+    static const ClientBufferAllocator* StorePool(
+        const TransferSubmitter& submitter) {
+        return submitter.store_buffer_allocator_.get();
+    }
+};
 
 // Test fixture for TransferTask tests
 // TODO: Currently, this test does not cover TransferSubmitter and
@@ -500,6 +514,182 @@ TEST_F(TransferTaskTest, TransferScatterHandlesFragmentedGpuBuffers) {
     EXPECT_EQ(cudaFree(gpu_destination), cudaSuccess);
 }
 #endif
+
+#ifdef USE_TCP
+TEST_F(TransferTaskTest, OwnedStoreGetAndPutRespectAdmissionDeadline) {
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", "1");
+    ScopedEnvVar disable_tent("MC_USE_TENT", "0");
+    ScopedEnvVar disable_memcpy("MC_STORE_MEMCPY", "0");
+    ScopedEnvVar staging_budget("MC_STORE_STAGING_MB", "4");
+    ScopedEnvVar tcp_bind("MC_TCP_BIND_ADDRESS", "127.0.0.1");
+    TransferEngine server(false), client(false);
+    ASSERT_EQ(server.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    ASSERT_EQ(client.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    std::vector<char> remote(128, 'r'), local(128, 'l');
+    ASSERT_EQ(server.registerLocalMemory(remote.data(), remote.size(), "cpu:0"),
+              0);
+    Replica::Descriptor replica;
+    auto& memory = replica.get_memory_descriptor().buffer_descriptor;
+    memory.size_ = remote.size();
+    memory.buffer_address_ = reinterpret_cast<uintptr_t>(remote.data());
+    memory.transport_endpoint_ = server.getLocalIpAndPort();
+    std::vector<Slice> slices{{local.data(), local.size()}};
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(client, backend, client.getLocalIpAndPort());
+    ASSERT_TRUE(submitter.usesOwnedStoreTransfers());
+    EXPECT_FALSE(submitter.enableClassicRdmaHostBufferStaging());
+    for (auto op : {TransferRequest::READ, TransferRequest::WRITE}) {
+        auto expired = submitter.submit(replica, slices, op, nullptr, 0,
+                                        TransferIntent::kUnspecified,
+                                        std::chrono::steady_clock::now());
+        EXPECT_FALSE(expired.has_value());
+    }
+    EXPECT_EQ(local, std::vector<char>(128, 'l'));
+    EXPECT_EQ(remote, std::vector<char>(128, 'r'));
+
+    auto get = submitter.submit(replica, slices, TransferRequest::READ);
+    ASSERT_TRUE(get.has_value());
+    EXPECT_EQ(get->get(), ErrorCode::OK);
+    EXPECT_EQ(local, remote);
+    std::fill(local.begin(), local.end(), 'w');
+    // Inject bad_alloc after allocation and before submit. A batch with no
+    // tasks must be released immediately, without touching the remote bytes.
+    std::weak_ptr<Transport::BatchDesc> failed_batch;
+    TransferSubmitterTestPeer::BeforeStoreState(submitter, [&](BatchID batch) {
+        failed_batch = Transport::toBatchDesc(batch).cleanup_owner;
+        EXPECT_FALSE(failed_batch.expired());
+        throw std::bad_alloc();
+    });
+    EXPECT_THROW(submitter.submit(replica, slices, TransferRequest::WRITE),
+                 std::bad_alloc);
+    TransferSubmitterTestPeer::BeforeStoreState(submitter, {});
+    EXPECT_TRUE(failed_batch.expired());
+    EXPECT_EQ(client.getDeferredCleanupStats().pending_batches, 0u);
+    EXPECT_EQ(remote, std::vector<char>(128, 'r'));
+
+    auto put = submitter.submit(replica, slices, TransferRequest::WRITE);
+    ASSERT_TRUE(put.has_value());
+    std::fill(local.begin(), local.end(), 'x');
+    EXPECT_EQ(put->get(), ErrorCode::OK);
+    EXPECT_EQ(remote, std::vector<char>(128, 'w'));
+
+    // Even if the backend fills staging before the deadline, a caller that
+    // observes expiry must not publish the payload to its borrowed buffer.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    auto late_read =
+        submitter.submit(replica, slices, TransferRequest::READ, nullptr, 0,
+                         TransferIntent::kForegroundGet, deadline);
+    ASSERT_TRUE(late_read.has_value());
+    std::this_thread::sleep_until(deadline);
+    EXPECT_EQ(late_read->get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_EQ(local, std::vector<char>(128, 'x'));
+}
+#endif
+
+TEST_F(TransferTaskTest, ClassicRdmaHostStagingIsOptIn) {
+    const char* ip = std::getenv("MC_TEST_CLASSIC_RDMA_IP");
+    if (!ip || !*ip) GTEST_SKIP() << "requires a local RDMA test address";
+
+    ScopedEnvVar unset_force_tcp("MC_FORCE_TCP", nullptr);
+    ScopedEnvVar disable_tent("MC_USE_TENT", "0");
+    ScopedEnvVar disable_memcpy("MC_STORE_MEMCPY", "0");
+    ScopedEnvVar staging_budget("MC_STORE_STAGING_MB", "4");
+    ScopedEnvVar rdma_bind("MC_RDMA_BIND_ADDRESS", ip);
+    const std::string endpoint = std::string(ip) + ":0";
+    // Backing outlives the engines and their memory registrations.
+    std::vector<char> remote(4096, 'r'), local(4096, 'l');
+    TransferEngine server(true), client(true);
+    for (auto* engine : {&server, &client}) {
+        ASSERT_EQ(engine->init("P2PHANDSHAKE", endpoint, "", 0, "rdma"), 0);
+        if (!engine->getTransport("rdma")) {
+            ASSERT_NE(engine->installTransport("rdma", nullptr), nullptr);
+        }
+        ASSERT_FALSE(engine->isUsingTent());
+        ASSERT_FALSE(engine->isTcpOnly());
+    }
+    ASSERT_EQ(server.registerLocalMemory(remote.data(), remote.size(), "cpu:0"),
+              0);
+    Replica::Descriptor replica;
+    auto& memory = replica.get_memory_descriptor().buffer_descriptor;
+    memory.size_ = remote.size();
+    memory.buffer_address_ = reinterpret_cast<uintptr_t>(remote.data());
+    memory.transport_endpoint_ = server.getLocalIpAndPort();
+    std::vector<Slice> slices{{local.data(), local.size()}};
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter normal(client, backend, client.getLocalIpAndPort());
+    TransferSubmitter submitter(client, backend, client.getLocalIpAndPort());
+    EXPECT_FALSE(normal.usesOwnedStoreBuffers());
+    EXPECT_FALSE(normal.usesOwnedStoreTransfers());
+    EXPECT_FALSE(submitter.usesOwnedStoreBuffers());
+    EXPECT_EQ(TransferSubmitterTestPeer::StorePool(submitter), nullptr);
+    ASSERT_TRUE(submitter.enableClassicRdmaHostBufferStaging());
+    const auto* registered_pool =
+        TransferSubmitterTestPeer::StorePool(submitter);
+    ASSERT_NE(registered_pool, nullptr);
+    ASSERT_TRUE(submitter.enableClassicRdmaHostBufferStaging());
+    EXPECT_EQ(TransferSubmitterTestPeer::StorePool(submitter), registered_pool);
+    EXPECT_TRUE(submitter.usesOwnedStoreBuffers());
+    // Staging owns the caller's CPU memory, not the remote descriptor lease.
+    EXPECT_FALSE(submitter.usesOwnedStoreTransfers());
+    EXPECT_FALSE(normal.usesOwnedStoreBuffers());
+
+    // The default client still posts the registered caller buffer directly.
+    // Wait for success before changing it; mutating a borrowed in-flight
+    // source would violate the normal client's contract.
+    ASSERT_EQ(client.registerLocalMemory(local.data(), local.size(), "cpu:0"),
+              0);
+    bool default_staged = false;
+    TransferSubmitterTestPeer::BeforeStoreState(
+        normal, [&](BatchID) { default_staged = true; });
+    auto direct_load = normal.submit(replica, slices, TransferRequest::READ);
+    ASSERT_TRUE(direct_load.has_value());
+    ASSERT_EQ(direct_load->get(), ErrorCode::OK);
+    EXPECT_EQ(local, remote);
+    direct_load.reset();
+    std::fill(local.begin(), local.end(), 'd');
+    auto direct_put = normal.submit(replica, slices, TransferRequest::WRITE);
+    ASSERT_TRUE(direct_put.has_value());
+    ASSERT_EQ(direct_put->get(), ErrorCode::OK);
+    EXPECT_EQ(remote, std::vector<char>(remote.size(), 'd'));
+    direct_put.reset();
+    EXPECT_FALSE(default_staged);
+    EXPECT_EQ(client.unregisterLocalMemory(local.data()), 0);
+
+    // The staged route must work even with an unregistered borrowed buffer.
+    bool opt_in_staged = false;
+    TransferSubmitterTestPeer::BeforeStoreState(submitter, [&](BatchID batch) {
+        opt_in_staged = !Transport::toBatchDesc(batch).cleanup_owner.expired();
+    });
+    std::fill(local.begin(), local.end(), 'l');
+    auto load = submitter.submit(replica, slices, TransferRequest::READ);
+    ASSERT_TRUE(load.has_value());
+    ASSERT_EQ(load->get(), ErrorCode::OK);
+    EXPECT_EQ(local, remote);
+    EXPECT_TRUE(opt_in_staged);
+
+    std::fill(local.begin(), local.end(), 'w');
+    auto put = submitter.submit(replica, slices, TransferRequest::WRITE);
+    ASSERT_TRUE(put.has_value());
+    // Staging snapshots WRITE before submission; only the original bytes
+    // must be delivered, even if the caller reuses its buffer immediately.
+    std::fill(local.begin(), local.end(), 'x');
+    ASSERT_EQ(put->get(), ErrorCode::OK);
+    EXPECT_EQ(remote, std::vector<char>(remote.size(), 'w'));
+
+    // Expiry prevents publication into the caller's bytes, even if the
+    // transport completed the read into its registered staging in time.
+    std::fill(local.begin(), local.end(), 'l');
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    auto expired =
+        submitter.submit(replica, slices, TransferRequest::READ, nullptr, 0,
+                         TransferIntent::kForegroundGet, deadline);
+    ASSERT_TRUE(expired.has_value());
+    std::this_thread::sleep_until(deadline);
+    EXPECT_EQ(expired->get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_EQ(local, std::vector<char>(local.size(), 'l'));
+}
 
 // Same-host endpoints from different processes are not locally addressable.
 TEST_F(TransferTaskTest, IsSameProcessEndpoint) {

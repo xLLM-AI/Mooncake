@@ -1,4 +1,5 @@
 #include "transfer_task.h"
+#include "client_buffer.h"
 
 #include <glog/logging.h>
 
@@ -20,6 +21,7 @@
 #include "device/accelerator_registry.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
+#include "transport/rdma_transport/store_rdma_diagnostic.h"
 #ifdef USE_TENT
 #include "tent/transfer_engine.h"
 #endif
@@ -754,6 +756,10 @@ void MemcpyWorkerPool::workerThread() {
                 auto runtime_accelerator =
                     device::GetAcceleratorRegistry().RuntimeAccelerators();
                 for (const auto& op : task.operations) {
+                    if (std::chrono::steady_clock::now() >= task.deadline) {
+                        ok = false;
+                        break;
+                    }
                     device::PointerInfo src_info;
                     device::PointerInfo dst_info;
                     auto* src_device = runtime_accelerator.FindDeviceForPointer(
@@ -823,7 +829,57 @@ void MemcpyWorkerPool::workerThread() {
 // TransferEngineOperationState Implementation
 // ============================================================================
 
+// Borrowed application pointers are used only before admission (WRITE copy-in)
+// or after a successful wait (READ copy-out). Only the owned staging addresses
+// are published to the transport, including on partial submission.
+class StoreTransferBuffer {
+   public:
+    explicit StoreTransferBuffer(BufferHandle buffer)
+        : buffer_(std::move(buffer)) {}
+
+    bool Prepare(std::vector<TransferRequest>& requests) {
+        auto accelerator =
+            device::GetAcceleratorRegistry().RuntimeAccelerators();
+        auto* next = static_cast<char*>(buffer_.ptr());
+        for (auto& request : requests) {
+            if (request.length == 0) continue;
+            if (request.opcode == TransferRequest::WRITE) {
+                if (!accelerator.CopyToHost(next, request.source,
+                                            request.length))
+                    return false;
+            } else {
+                reads_.emplace_back(request.source, next, request.length);
+            }
+            request.source = next;
+            next += request.length;
+        }
+        return true;
+    }
+
+    bool CopyReads() {
+        auto accelerator =
+            device::GetAcceleratorRegistry().RuntimeAccelerators();
+        for (const auto& read : reads_) {
+            if (!accelerator.CopyFromHost(read.dest, read.src, read.size))
+                return false;
+        }
+        return true;
+    }
+
+   private:
+    BufferHandle buffer_;
+    std::vector<MemcpyOperation> reads_;
+};
+
+void TransferEngineOperationState::releaseOwnedBatch() {
+    if (!buffer_) return;
+    engine_.freeBatchID(batch_id_);
+    batch_id_ = INVALID_BATCH_ID;
+    buffer_.reset();
+}
+
 TransferEngineOperationState::~TransferEngineOperationState() {
+    if (batch_id_ == INVALID_BATCH_ID) return;
 #ifdef USE_TENT
     if (tent_engine_)
         tent_engine_->freeBatch(batch_id_);
@@ -843,6 +899,41 @@ bool TransferEngineOperationState::is_completed() {
 }
 
 void TransferEngineOperationState::check_task_status() {
+    if (buffer_) {
+        if (std::chrono::steady_clock::now() >= deadline_) {
+            LOG_EVERY_N(WARNING, 32)
+                << "PREFILL_DIAG event=store_owned_deadline"
+                << " tasks=" << batch_size_
+                << " elapsed_ms=" << getCurrentTimeInMilli() - start_ts_
+                << " borrowed_read_copyback=false";
+            set_result_internal(ErrorCode::TRANSFER_FAIL);
+            return;
+        }
+        TransferStatus status{};
+        const auto queried = engine_.getBatchTransferStatus(batch_id_, status);
+        if (!queried.ok()) {
+            LOG_EVERY_N(WARNING, 32)
+                << "PREFILL_DIAG event=store_status_query_error"
+                << " tasks=" << batch_size_ << " code=" << queried.code();
+            set_result_internal(ErrorCode::TRANSFER_FAIL);
+            return;
+        }
+        switch (status.s) {
+            case TransferStatusEnum::COMPLETED:
+                set_result_internal(std::chrono::steady_clock::now() <
+                                                deadline_ &&
+                                            buffer_->CopyReads()
+                                        ? ErrorCode::OK
+                                        : ErrorCode::TRANSFER_FAIL);
+                return;
+            case TransferStatusEnum::WAITING:
+            case TransferStatusEnum::PENDING:
+                return;
+            default:
+                set_result_internal(ErrorCode::TRANSFER_FAIL);
+                return;
+        }
+    }
     // Check all transfers in the batch.
     // Wait for ALL tasks to reach a terminal state before setting the result,
     // even if some have already failed. This prevents the caller from seeing
@@ -945,10 +1036,16 @@ void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
 
     VLOG(1) << "Setting transfer result for batch " << batch_id_ << " to "
             << static_cast<int>(error_code);
+    releaseOwnedBatch();
     result_.emplace(error_code);
 }
 
 void TransferEngineOperationState::wait_for_completion() {
+    if (owned_batch_) {
+        while (!is_completed())
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        return;
+    }
     if (is_completed()) {
         return;
     }
@@ -1021,7 +1118,16 @@ void TransferEngineOperationState::wait_for_completion() {
             LOG(ERROR) << "Failed to complete transfers after "
                        << timeout_milliseconds << " milliseconds for batch "
                        << batch_id_;
-            set_result_internal(ErrorCode::TRANSFER_FAIL);
+            {
+                // result_ is shared with concurrent completion paths
+                // (is_completed()/check_task_status() hold mutex_ when they
+                // set it, and the event-driven branch below wraps its
+                // set_result_internal() in the same lock). Lock this path
+                // too, or a late completion racing the timeout is a data
+                // race on result_.
+                std::lock_guard<std::mutex> lock(mutex_);
+                set_result_internal(ErrorCode::TRANSFER_FAIL);
+            }
             return;
         }
 
@@ -1111,7 +1217,7 @@ TransferSubmitter::TransferSubmitter(
 std::optional<TransferFuture> TransferSubmitter::submit(
     const Replica::Descriptor& replica, std::vector<Slice>& slices,
     TransferRequest::OpCode op_code, void* ptr, size_t size,
-    TransferIntent intent) {
+    TransferIntent intent, std::chrono::steady_clock::time_point deadline) {
     std::optional<TransferFuture> future;
 
     if (replica.is_memory_replica()) {
@@ -1123,17 +1229,19 @@ std::optional<TransferFuture> TransferSubmitter::submit(
         }
 
         if (op_code == TransferRequest::READ) {
-            future = submitMemoryReadOperation(handle, slices, 0, intent);
+            future =
+                submitMemoryReadOperation(handle, slices, 0, intent, deadline);
         } else {
             TransferStrategy strategy = selectStrategy(handle, slices);
 
             switch (strategy) {
                 case TransferStrategy::LOCAL_MEMCPY:
-                    future = submitMemcpyOperation(handle, slices, op_code);
+                    future = submitMemcpyOperation(handle, slices, op_code, 0,
+                                                   deadline);
                     break;
                 case TransferStrategy::TRANSFER_ENGINE:
-                    future = submitTransferEngineOperation(handle, slices,
-                                                           op_code, 0, intent);
+                    future = submitTransferEngineOperation(
+                        handle, slices, op_code, 0, intent, deadline);
                     break;
                 default:
                     LOG(ERROR) << "Unknown transfer strategy: " << strategy;
@@ -1164,7 +1272,8 @@ std::optional<TransferFuture> TransferSubmitter::submit(
 std::optional<TransferFuture> TransferSubmitter::submit_batch(
     const std::vector<Replica::Descriptor>& replicas,
     std::vector<std::vector<Slice>>& all_slices,
-    TransferRequest::OpCode op_code, TransferIntent intent) {
+    TransferRequest::OpCode op_code, TransferIntent intent,
+    std::chrono::steady_clock::time_point deadline) {
     if (replicas.size() != all_slices.size()) {
         LOG(ERROR) << "Mismatched replicas and slice lists";
         return std::nullopt;
@@ -1236,9 +1345,10 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
             offset += slice.size;
         }
     }
-    auto future = use_local_memcpy
-                      ? submitMemcpyOperations(std::move(memcpy_operations))
-                      : submitTransfer(requests, intent);
+    auto future =
+        use_local_memcpy
+            ? submitMemcpyOperations(std::move(memcpy_operations), deadline)
+            : submitTransfer(requests, intent, deadline, true);
     // Update metrics on successful submission
     if (future.has_value()) {
         for (auto& slices : all_slices) {
@@ -1727,18 +1837,21 @@ void TransferSubmitter::appendMemcpyOperations(
 
 std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperation(
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
-    const TransferRequest::OpCode op_code, uint64_t src_offset) {
+    const TransferRequest::OpCode op_code, uint64_t src_offset,
+    std::chrono::steady_clock::time_point deadline) {
     std::vector<MemcpyOperation> operations;
     operations.reserve(slices.size());
     appendMemcpyOperations(handle, slices, op_code, src_offset, operations);
-    return submitMemcpyOperations(std::move(operations));
+    return submitMemcpyOperations(std::move(operations), deadline);
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperations(
-    std::vector<MemcpyOperation> operations) {
+    std::vector<MemcpyOperation> operations,
+    std::chrono::steady_clock::time_point deadline) {
     auto state = std::make_shared<MemcpyOperationState>();
     const size_t operation_count = operations.size();
     MemcpyTask task(std::move(operations), state);
+    task.deadline = deadline;
     memcpy_pool_->submitTask(std::move(task));
 
     VLOG(1) << "Memcpy transfer submitted to worker pool with "
@@ -1747,12 +1860,117 @@ std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperations(
     return TransferFuture(state);
 }
 
+size_t TransferSubmitter::storeStagingCapacityBytes() {
+    return static_cast<size_t>(std::min(
+               2048, GetPositiveEnvOrDefault("MC_STORE_STAGING_MB", 256))) *
+           1024 * 1024;
+}
+
+bool TransferSubmitter::usesOwnedStoreTransfers() const {
+    return !tent_engine_ &&
+           (engine_.isTcpOnly() || engine_.getTransport("ascend"));
+}
+
+bool TransferSubmitter::enableClassicRdmaHostBufferStaging() {
+    if (tent_engine_ || !engine_.getTransport("rdma")) return false;
+    std::lock_guard lock(store_buffer_mutex_);
+    if (rdma_host_buffer_staging_.load(std::memory_order_relaxed)) return true;
+    const size_t capacity = storeStagingCapacityBytes();
+    const auto start = std::chrono::steady_clock::now();
+    LOG(INFO) << "PREFILL_DIAG event=store_staging_init_begin endpoint="
+              << local_endpoint_ << " capacity_bytes=" << capacity;
+    const bool ready = initializeStoreBufferAllocatorLocked(capacity);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    LOG_IF(ERROR, !ready)
+        << "PREFILL_DIAG event=store_staging_init_failed endpoint="
+        << local_endpoint_ << " elapsed_ms=" << elapsed.count();
+    if (!ready) return false;
+    rdma_host_buffer_staging_.store(true, std::memory_order_relaxed);
+    LOG(INFO) << "PREFILL_DIAG event=store_staging_init_ready endpoint="
+              << local_endpoint_ << " elapsed_ms=" << elapsed.count();
+    return true;
+}
+
+bool TransferSubmitter::initializeStoreBufferAllocatorLocked(size_t capacity) {
+    if (store_buffer_allocator_) return true;
+    if (store_buffer_registration_failed_) return false;
+    std::shared_ptr<ClientBufferAllocator> allocator;
+    try {
+        allocator = ClientBufferAllocator::create(
+            capacity, engine_.getTransport("ascend") ? "ascend" : "tcp");
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    // A failed registration can leave partially installed transport state.
+    // Keep the backing alive until transfer engine teardown in that case too.
+    engine_.retainStoreBufferBacking(allocator);
+    if (engine_.registerLocalMemory(allocator->getBase(), capacity, "cpu:0",
+                                    false, false) != 0) {
+        store_buffer_registration_failed_ = true;
+        return false;
+    }
+    store_buffer_allocator_ = std::move(allocator);
+    return true;
+}
+
+bool TransferSubmitter::usesOwnedStoreBuffers() const {
+    return usesOwnedStoreTransfers() ||
+           rdma_host_buffer_staging_.load(std::memory_order_relaxed);
+}
+
 std::optional<TransferFuture> TransferSubmitter::submitTransfer(
-    std::vector<TransferRequest>& requests, TransferIntent intent) {
+    std::vector<TransferRequest>& requests, TransferIntent intent,
+    std::chrono::steady_clock::time_point deadline,
+    bool protect_store_buffers) {
     const size_t batch_size = requests.size();
 
     BatchID batch_id = INVALID_BATCH_ID;
     Status s;
+    std::shared_ptr<StoreTransferBuffer> buffer;
+    if (protect_store_buffers && usesOwnedStoreBuffers()) {
+        deadline = std::min(
+            deadline, std::chrono::steady_clock::now() + kStoreTransferWait);
+        if (std::chrono::steady_clock::now() >= deadline) return std::nullopt;
+        size_t bytes = 0;
+        for (const auto& request : requests) {
+            if (request.length > std::numeric_limits<size_t>::max() - bytes ||
+                (request.length != 0 && request.source == nullptr))
+                return std::nullopt;
+            bytes += request.length;
+        }
+        if (bytes == 0) return std::nullopt;
+        std::optional<BufferHandle> handle;
+        {
+            std::lock_guard lock(store_buffer_mutex_);
+            if (std::chrono::steady_clock::now() >= deadline)
+                return std::nullopt;
+            if (!store_buffer_allocator_) {
+                // An opted-in RNIC client must already have a pool. Keep the
+                // old lazy initialization only for classic TCP/Ascend clients.
+                if (rdma_host_buffer_staging_.load(std::memory_order_relaxed))
+                    return std::nullopt;
+                const size_t capacity = storeStagingCapacityBytes();
+                if (bytes > capacity ||
+                    !initializeStoreBufferAllocatorLocked(capacity))
+                    return std::nullopt;
+                if (std::chrono::steady_clock::now() >= deadline)
+                    return std::nullopt;
+            }
+            handle = store_buffer_allocator_->allocate(bytes);
+        }
+        if (!handle) {
+            LOG(WARNING) << "PREFILL_DIAG event=store_staging_exhausted"
+                         << " requested_bytes=" << bytes
+                         << " capacity_bytes=" << storeStagingCapacityBytes()
+                         << " tasks=" << batch_size;
+            return std::nullopt;
+        }
+        buffer = std::make_shared<StoreTransferBuffer>(std::move(*handle));
+        if (!buffer->Prepare(requests) ||
+            std::chrono::steady_clock::now() >= deadline)
+            return std::nullopt;
+    }
 
 #ifdef USE_TENT
     if (tent_engine_) {
@@ -1799,22 +2017,74 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
     } else
 #endif
     {
-        batch_id = engine_.allocateBatchID(batch_size);
+        batch_id = buffer
+                       ? engine_.allocateBatchID(
+                             batch_size,
+                             std::make_shared<TransferCancellation>(deadline))
+                       : engine_.allocateBatchID(batch_size);
         if (batch_id == INVALID_BATCH_ID) {
             LOG(ERROR) << "Failed to allocate batch ID";
             return std::nullopt;
         }
-        s = engine_.submitTransfer(batch_id, requests);
+        std::shared_ptr<TransferEngineOperationState> state;
+        try {
+            // Establish the cleanup owner before any submission can dispatch.
+            if (buffer && before_store_state_for_test_)
+                before_store_state_for_test_(batch_id);
+            state = std::make_shared<TransferEngineOperationState>(
+                engine_, batch_id, batch_size, buffer, deadline);
+        } catch (...) {
+            engine_.freeBatchID(batch_id);
+            throw;
+        }
+        if (buffer) engine_.retainStoreBatchBuffer(batch_id, buffer);
+        bool first_rdma = false;
+        bool read = false;
+        if (buffer &&
+            rdma_host_buffer_staging_.load(std::memory_order_relaxed)) {
+            static std::atomic<bool> rdma_read_seen{false};
+            static std::atomic<bool> rdma_write_seen{false};
+            read = requests.front().opcode == TransferRequest::READ;
+            auto& seen = read ? rdma_read_seen : rdma_write_seen;
+            first_rdma = !seen.load(std::memory_order_relaxed) &&
+                         !seen.exchange(true, std::memory_order_relaxed);
+        }
+        // 1 = first read, 2 = first write, scoped to this PID. Unlike BatchID,
+        // this trace ID does not expose a pointer value in logs.
+        if (first_rdma && storeRdmaDiagnosticEnabled()) {
+            Transport::toBatchDesc(batch_id).store_rdma_trace_id = read ? 1 : 2;
+        }
+        const auto submit_start = first_rdma
+                                      ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+        LOG_IF(INFO, first_rdma)
+            << "PREFILL_DIAG event=store_rdma_submit_begin endpoint="
+            << local_endpoint_ << " op=" << (read ? "read" : "write")
+            << " tasks=" << batch_size << " trace_id=" << (read ? 1 : 2);
+        try {
+            s = engine_.submitTransfer(batch_id, requests);
+        } catch (...) {
+            LOG(ERROR) << "Store transfer submission threw; retiring batch";
+            return std::nullopt;
+        }
+        LOG_IF(INFO, first_rdma)
+            << "PREFILL_DIAG event=store_rdma_submit_return endpoint="
+            << local_endpoint_ << " op=" << (read ? "read" : "write")
+            << " trace_id=" << (read ? 1 : 2) << " status=" << s.code()
+            << " elapsed_us="
+            << std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - submit_start)
+                   .count();
         if (!s.ok()) {
             LOG(ERROR) << "Failed to submit all transfers, error code is "
                        << s.code();
-            engine_.freeBatchID(batch_id);
             return std::nullopt;
         }
+        return TransferFuture(state);
     }
 
     auto state = std::make_shared<TransferEngineOperationState>(
-        engine_, batch_id, batch_size);
+        engine_, batch_id, batch_size, std::move(buffer), deadline);
 
     return TransferFuture(state);
 }
@@ -1822,7 +2092,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
 std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
     const TransferRequest::OpCode op_code, uint64_t src_offset,
-    TransferIntent intent) {
+    TransferIntent intent, std::chrono::steady_clock::time_point deadline) {
     if (handle.transport_endpoint_.empty()) {
         LOG(ERROR) << "Transport endpoint is empty for handle with address "
                    << handle.buffer_address_;
@@ -1871,21 +2141,23 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
         offset += slice.size;
         requests.emplace_back(request);
     }
-    return submitTransfer(requests, intent);
+    return submitTransfer(requests, intent, deadline, true);
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitMemoryReadOperation(
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
-    uint64_t src_offset, TransferIntent intent) {
+    uint64_t src_offset, TransferIntent intent,
+    std::chrono::steady_clock::time_point deadline) {
     TransferStrategy strategy = selectStrategy(handle, slices);
 
     if (strategy == TransferStrategy::LOCAL_MEMCPY) {
         return submitMemcpyOperation(handle, slices, TransferRequest::READ,
-                                     src_offset);
+                                     src_offset, deadline);
     }
     if (strategy == TransferStrategy::TRANSFER_ENGINE) {
-        return submitTransferEngineOperation(
-            handle, slices, TransferRequest::READ, src_offset, intent);
+        return submitTransferEngineOperation(handle, slices,
+                                             TransferRequest::READ, src_offset,
+                                             intent, deadline);
     }
 
     LOG(ERROR) << "Read only supports LOCAL_MEMCPY or TRANSFER_ENGINE, got: "
@@ -1895,16 +2167,18 @@ std::optional<TransferFuture> TransferSubmitter::submitMemoryReadOperation(
 
 std::optional<TransferFuture> TransferSubmitter::submitMemoryWriteOperation(
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
-    uint64_t dst_offset, TransferIntent intent) {
+    uint64_t dst_offset, TransferIntent intent,
+    std::chrono::steady_clock::time_point deadline) {
     TransferStrategy strategy = selectStrategy(handle, slices);
 
     if (strategy == TransferStrategy::LOCAL_MEMCPY) {
         return submitMemcpyOperation(handle, slices, TransferRequest::WRITE,
-                                     dst_offset);
+                                     dst_offset, deadline);
     }
     if (strategy == TransferStrategy::TRANSFER_ENGINE) {
-        return submitTransferEngineOperation(
-            handle, slices, TransferRequest::WRITE, dst_offset, intent);
+        return submitTransferEngineOperation(handle, slices,
+                                             TransferRequest::WRITE, dst_offset,
+                                             intent, deadline);
     }
 
     LOG(ERROR) << "Write only supports LOCAL_MEMCPY or TRANSFER_ENGINE, got: "
@@ -1914,7 +2188,8 @@ std::optional<TransferFuture> TransferSubmitter::submitMemoryWriteOperation(
 
 std::optional<TransferFuture> TransferSubmitter::submitRangeRead(
     const Replica::Descriptor& replica, std::vector<Slice>& slices,
-    uint64_t src_offset, TransferIntent intent) {
+    uint64_t src_offset, TransferIntent intent,
+    std::chrono::steady_clock::time_point deadline) {
     std::optional<TransferFuture> future;
 
     if (replica.is_memory_replica()) {
@@ -1931,7 +2206,8 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeRead(
             return std::nullopt;
         }
 
-        future = submitMemoryReadOperation(handle, slices, src_offset, intent);
+        future = submitMemoryReadOperation(handle, slices, src_offset, intent,
+                                           deadline);
     } else if (replica.is_nof_replica()) {
         LOG(ERROR) << "Range read not supported for NoF replicas";
         return std::nullopt;
@@ -1950,7 +2226,8 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeRead(
 
 std::optional<TransferFuture> TransferSubmitter::submitRangeWrite(
     const Replica::Descriptor& replica, std::vector<Slice>& slices,
-    uint64_t dst_offset, TransferIntent intent) {
+    uint64_t dst_offset, TransferIntent intent,
+    std::chrono::steady_clock::time_point deadline) {
     std::optional<TransferFuture> future;
 
     if (replica.is_memory_replica()) {
@@ -1967,7 +2244,8 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeWrite(
             return std::nullopt;
         }
 
-        future = submitMemoryWriteOperation(handle, slices, dst_offset, intent);
+        future = submitMemoryWriteOperation(handle, slices, dst_offset, intent,
+                                            deadline);
     } else if (replica.is_nof_replica()) {
         LOG(ERROR) << "Range write not supported for NoF replicas";
         return std::nullopt;

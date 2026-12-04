@@ -49,6 +49,8 @@ class QueryResult {
     const std::vector<Replica::Descriptor> replicas;
     /** @brief Time point when the lease for this key expires */
     const std::chrono::steady_clock::time_point lease_timeout;
+    const std::optional<std::chrono::steady_clock::time_point>
+        transfer_deadline;
     /** @brief Optional full-object checksum */
     const std::optional<uint64_t> object_checksum;
     /** @brief Tenant scope the master resolved the query to, when the master
@@ -59,9 +61,12 @@ class QueryResult {
         std::vector<Replica::Descriptor>&& replicas_param,
         std::chrono::steady_clock::time_point lease_timeout_param,
         std::optional<uint64_t> object_checksum_param = std::nullopt,
-        std::optional<std::string> resolved_tenant_id_param = std::nullopt)
+        std::optional<std::string> resolved_tenant_id_param = std::nullopt,
+        std::optional<std::chrono::steady_clock::time_point>
+            transfer_deadline_param = std::nullopt)
         : replicas(std::move(replicas_param)),
           lease_timeout(lease_timeout_param),
+          transfer_deadline(transfer_deadline_param),
           object_checksum(object_checksum_param),
           resolved_tenant_id(std::move(resolved_tenant_id_param)) {}
 
@@ -151,6 +156,8 @@ class Client {
     // Test-only accessor for the wiring above: the initiator this client
     // ended up with (nullptr = NoF unavailable in this process).
     std::shared_ptr<NVMeoFInitiator> GetNofInitiatorForTesting() const;
+
+    bool EnableClassicRdmaHostBufferStaging();
 
     /**
      * @brief Retrieves data for a given key
@@ -1020,33 +1027,51 @@ class Client {
         const std::string& metadata_connstring, const std::string& protocol,
         const std::optional<std::string>& device_names);
     void InitTransferSubmitter();
-    ErrorCode TransferData(
-        const Replica::Descriptor& replica_descriptor,
-        std::vector<Slice>& slices, TransferRequest::OpCode op_code,
-        TransferIntent intent = TransferIntent::kUnspecified);
+    ErrorCode TransferData(const Replica::Descriptor& replica_descriptor,
+                           std::vector<Slice>& slices,
+                           TransferRequest::OpCode op_code,
+                           TransferIntent intent = TransferIntent::kUnspecified,
+                           std::chrono::steady_clock::time_point deadline =
+                               std::chrono::steady_clock::time_point::max());
     ErrorCode TransferReadInternal(
         const Replica::Descriptor& replica_descriptor,
-        std::vector<Slice>& slices, uint64_t src_offset);
+        std::vector<Slice>& slices, uint64_t src_offset,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
     // Internal async range submission helpers (return the transfer future).
     // Used by the synchronous TransferReadRange/WriteRange and the batch
+    bool UsesOwnedStoreTransfers() const;
+    std::chrono::steady_clock::time_point StoreReadDeadline(
+        const QueryResult& query) const;
+    std::chrono::steady_clock::time_point StoreWriteDeadline(
+        const Replica::Descriptor& replica,
+        std::chrono::steady_clock::time_point started) const;
+
     // range transfer methods; not part of the public API.
     std::optional<TransferFuture> SubmitRangeRead(
         const Replica::Descriptor& replica_descriptor,
-        std::vector<Slice>& slices, uint64_t src_offset);
+        std::vector<Slice>& slices, uint64_t src_offset,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
     std::optional<TransferFuture> SubmitRangeWrite(
         const Replica::Descriptor& replica_descriptor,
         std::vector<Slice>& slices, uint64_t dst_offset);
     ErrorCode TransferWrite(
         const Replica::Descriptor& replica_descriptor,
         std::vector<Slice>& slices,
-        TransferIntent intent = TransferIntent::kUnspecified);
-    ErrorCode TransferRead(
+        TransferIntent intent = TransferIntent::kUnspecified,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
+    ErrorCode TransferRead(const Replica::Descriptor& replica_descriptor,
+                           std::vector<Slice>& slices,
+                           TransferIntent intent = TransferIntent::kUnspecified,
+                           std::chrono::steady_clock::time_point deadline =
+                               std::chrono::steady_clock::time_point::max());
+    ErrorCode TransferReadRange(
         const Replica::Descriptor& replica_descriptor,
-        std::vector<Slice>& slices,
-        TransferIntent intent = TransferIntent::kUnspecified);
-    ErrorCode TransferReadRange(const Replica::Descriptor& replica_descriptor,
-                                std::vector<Slice>& slices,
-                                uint64_t src_offset);
+        std::vector<Slice>& slices, uint64_t src_offset,
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max());
     ErrorCode ReadDfsReplica(const std::string& key,
                              const Replica::Descriptor& replica_descriptor,
                              std::vector<Slice>& slices);
@@ -1059,7 +1084,8 @@ class Client {
 
     void PutToLocalFile(const std::string& object_key,
                         const std::vector<Slice>& slices,
-                        const DiskDescriptor& disk_descriptor);
+                        const DiskDescriptor& disk_descriptor,
+                        std::optional<UUID> write_attempt);
     /**
      * @brief Initialize local hot cache
      * @return ErrorCode::OK if disabled or initialized successfully;
@@ -1111,7 +1137,8 @@ class Client {
         const std::vector<ObjectKey>& keys,
         const std::vector<std::vector<Slice>>& batched_slices);
     void StartBatchPut(std::vector<PutOperation>& ops,
-                       const ReplicateConfig& config);
+                       const ReplicateConfig& config,
+                       bool allow_write_attempt = true);
     void ComputeBatchObjectChecksums(std::vector<PutOperation>& ops);
     void StageWriteBuffersForRemoteReplicas(std::vector<PutOperation>& ops,
                                             const WriteBufferStager& stager);

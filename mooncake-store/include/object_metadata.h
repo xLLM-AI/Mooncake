@@ -101,6 +101,8 @@ struct ObjectMetadata {
 
     // Updated by UpsertStart (Case B) to reflect the new writer.
     UUID client_id;
+    // An in-flight capability, deliberately not restored across promotion.
+    std::optional<UUID> write_attempt;
     // Updated by UpsertStart (Case B) to reset the discard timeout.
     std::chrono::system_clock::time_point put_start_time;
     const ObjectDataType data_type{ObjectDataType::UNKNOWN};
@@ -154,9 +156,7 @@ struct ObjectMetadata {
     mutable std::optional<std::chrono::system_clock::time_point>
         soft_pin_timeout GUARDED_BY(lock);  // committed object soft-pin
                                             // deadline
-    // Replica IDs scope this action to the current write. PutEnd does not
-    // carry a generation token, so a stale End from the same client cannot
-    // otherwise be distinguished from the current write.
+    // Replica IDs scope this action to replicas started by the current write.
     HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
@@ -319,6 +319,18 @@ struct ObjectMetadata {
         SpinLocker locker(&lock);
         lease_->GrantReadLease(ttl);
     }
+
+    void GrantProtectedReadLease(std::chrono::milliseconds ttl) const {
+        protected_read_lease_.GrantReadLease(ttl);
+    }
+
+    bool HasProtectedReaders(std::chrono::system_clock::time_point now) const {
+        return !protected_read_lease_.IsExpired(now);
+    }
+
+    // Separate from the group lease: force may override legacy eviction
+    // protection, but must not revoke an issued transfer grant.
+    mutable Lease protected_read_lease_;
 
     // Whether the authoritative lease is expired.
     bool IsLeaseExpired() const {

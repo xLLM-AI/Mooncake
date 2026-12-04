@@ -1708,6 +1708,69 @@ TEST_F(RealClientTest, TestBatchMultiBuffersGroupedByTarget) {
     ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
 }
 
+TEST_F(RealClientTest, TestOwnedReadsAndWritesFitEachChunk) {
+    ScopedEnvVar classic("MC_USE_TENT", "0");
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", "1");
+    ScopedEnvVar no_memcpy("MC_STORE_MEMCPY", "0");
+    ScopedEnvVar staging_mb("MC_STORE_STAGING_MB", "1");
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    master_address_ = master_.master_address();
+    ASSERT_EQ(py_client_->setup_real("localhost:17826", "P2PHANDSHAKE",
+                                     16 * 1024 * 1024, 16 * 1024 * 1024, "tcp",
+                                     "", master_address_),
+              0);
+    constexpr size_t kBytes = 768 * 1024;
+    constexpr size_t kOversized = 2 * kBytes;
+    std::string first(kBytes, 'f'), second(kBytes, 's');
+    std::string oversized(kOversized, 'x'), dest(2 * kBytes, '0');
+    for (auto* buffer : {&first, &second, &oversized, &dest}) {
+        ASSERT_EQ(py_client_->register_buffer(buffer->data(), buffer->size()),
+                  0);
+    }
+    const std::vector<std::vector<void*>> inputs{
+        {first.data()}, {oversized.data()}, {second.data()}};
+    const std::vector<std::vector<size_t>> sizes{
+        {kBytes}, {kOversized}, {kBytes}};
+    for (bool grouped : {false, true}) {
+        SCOPED_TRACE(grouped);
+        ReplicateConfig config;
+        config.prefer_alloc_in_same_node = grouped;
+        const std::string prefix = grouped ? "grouped-" : "default-";
+        const std::vector<std::string> keys{
+            prefix + "first", prefix + "too-large", prefix + "second"};
+        std::fill(first.begin(), first.end(), 'f');
+        std::fill(second.begin(), second.end(), 's');
+        // The grouped read also exceeds 1 MiB and must split into two chunks.
+        // Check the retrieved contents after both PUT and Upsert.
+        for (bool upsert : {false, true}) {
+            SCOPED_TRACE(upsert);
+            if (upsert) {
+                std::fill(first.begin(), first.end(), 'g');
+                std::fill(second.begin(), second.end(), 't');
+            }
+            const auto writes =
+                upsert ? py_client_->batch_upsert_from_multi_buffers(
+                             keys, inputs, sizes, config)
+                       : py_client_->batch_put_from_multi_buffers(
+                             keys, inputs, sizes, config);
+            ASSERT_EQ(writes.size(), keys.size());
+            EXPECT_EQ(writes[0], 0);
+            EXPECT_EQ(writes[1], toInt(ErrorCode::BUFFER_OVERFLOW));
+            EXPECT_EQ(writes[2], 0);
+            ASSERT_EQ(
+                py_client_->batch_get_into_multi_buffers(
+                    {keys[0], keys[2]}, {{dest.data()}, {dest.data() + kBytes}},
+                    {{kBytes}, {kBytes}}, true),
+                std::vector<int>(2, kBytes));
+            EXPECT_EQ(dest.substr(0, kBytes), first);
+            EXPECT_EQ(dest.substr(kBytes), second);
+        }
+    }
+    for (auto* buffer : {&dest, &oversized, &second, &first}) {
+        ASSERT_EQ(py_client_->unregister_buffer(buffer->data()), 0);
+    }
+}
+
 TEST_F(RealClientTest, TestPutGetSessionRanges) {
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
         << "Failed to start in-proc master";

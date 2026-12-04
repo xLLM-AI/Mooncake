@@ -510,8 +510,9 @@ inline tl::expected<void, ErrorCode> gather_maybe_device_to_host(
 // replica_selection.h (included above) so they can be unit-tested directly.
 using mooncake::SelectBestReplica;
 
-// Preserve the selected medium and lease. Affinity-enabled memory reads retain
-// their candidates until the actual destination of each read is known.
+// Preserve the selected medium and both lease deadlines. Affinity-enabled
+// memory reads retain their candidates until the actual destination of each
+// read is known.
 inline QueryResult FilterQueryResult(const QueryResult &qr,
                                      const Replica::Descriptor &replica,
                                      bool include_object_checksum = true) {
@@ -520,7 +521,7 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
                                    StoreHcaAffinityEnabled()),
         qr.lease_timeout,
         include_object_checksum ? qr.object_checksum : std::nullopt,
-        qr.resolved_tenant_id);
+        qr.resolved_tenant_id, qr.transfer_deadline);
 }
 
 // Shared object-byte range overflow check (same semantics as
@@ -1697,6 +1698,10 @@ int RealClient::setup_real(
         protocol, rdma_devices, master_server_addr, transfer_engine,
         ipc_socket_path, 50052, enable_ssd_offload, true, ssd_offload_path,
         tenant_id, enable_client_http_server, client_http_port));
+}
+
+bool RealClient::enable_classic_rdma_host_buffer_staging() {
+    return client_ && client_->EnableClassicRdmaHostBufferStaging();
 }
 
 namespace {

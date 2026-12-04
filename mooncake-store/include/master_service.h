@@ -84,6 +84,8 @@ class PrefetchTaskMasterTest;
 /*
  * @brief MasterService is the main class for the master server.
  * Lock order: To avoid deadlocks, the following lock order should be followed:
+ * 0. segment_lifecycle_mutex_ (segment transitions through OpLog enqueue;
+ *    never held while waiting for durability)
  * 1. client_mutex_
  * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
  *    the tenant quota policy's policy lock)
@@ -406,7 +408,8 @@ class MasterService {
      * @return ErrorCode::OK on success, ErrorCode::REPLICA_IS_NOT_READY if not
      * ready
      */
-    auto GetReplicaList(const std::string& key, const TenantId& tenant_id)
+    auto GetReplicaList(const std::string& key, const TenantId& tenant_id,
+                        bool reserve_transfer_tail = false)
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
 
     /**
@@ -423,7 +426,8 @@ class MasterService {
      */
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& keys,
-                        const TenantId& tenant_id);
+                        const TenantId& tenant_id,
+                        bool reserve_transfer_tail = false);
 
     /**
      * @brief Read-only batch replica list query for admin use.
@@ -475,7 +479,8 @@ class MasterService {
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
     auto PutRevoke(const UUID& client_id, const std::string& key,
-                   const TenantId& tenant_id, ReplicaType replica_type)
+                   const TenantId& tenant_id, ReplicaType replica_type,
+                   std::optional<UUID> write_attempt = std::nullopt)
         -> tl::expected<void, ErrorCode>;
 
     /**
@@ -1373,7 +1378,10 @@ class MasterService {
         const std::vector<std::string>& previous_media_hint = {});
     void FinalizeRemovedReplicasAfterDurable(
         const OpLogEntry& durable_entry,
-        const std::vector<ReplicaID>& replica_ids);
+        const std::vector<ReplicaID>& replica_ids,
+        bool quarantine_memory = false);
+    void QuarantineRevokedMemory(std::vector<Replica>& replicas);
+    void GrantWriteAdmission(Replica::Descriptor& descriptor) const;
     // The durable finalizers of a decision taken under a key's lock that was
     // let go of before the OpLog entry became durable. Those that name the
     // object by `ObjectRef` act only on that same publication, so a same-key
@@ -1933,7 +1941,7 @@ class MasterService {
     // for when no key is held goes to `follow_ups`.
     auto ReadReplicaList(const TenantId& tenant_id, const std::string& key,
                          const ObjectMetadata& metadata,
-                         ReadFollowUps& follow_ups)
+                         ReadFollowUps& follow_ups, bool reserve_transfer_tail)
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
     // An admin read of an object, which leaves it as it is.
     auto ReadReplicaListForAdmin(const ObjectMetadata& metadata) const
@@ -1943,6 +1951,10 @@ class MasterService {
     const int64_t allocation_epoch_;
 
     // Client related members
+    // Keep local segment transitions and their ordered event enqueue atomic
+    // with respect to mount, remount, explicit unmount and client offboarding.
+    std::mutex segment_lifecycle_mutex_;
+
     mutable std::shared_mutex client_mutex_;
     std::unordered_map<UUID, std::shared_ptr<ClientLivenessRecord>,
                        boost::hash<UUID>>
@@ -2396,14 +2408,12 @@ class MasterService {
     bool IsEvictableMemoryReplica(const Replica& replica) const;
 
     /**
-     * Appends a SEGMENT_MOUNT / SEGMENT_UNMOUNT entry without waiting for it
-     * to become durable. The local segment change has already happened and
-     * cannot be rolled back, so a failed append is only logged; nothing
-     * retries it.
+     * Commits a segment event using capacity reserved before the local change.
+     * Does not wait for durability; commit failures are returned to the caller.
      */
-    void PersistSegmentOpForHA(const char* why, OpType type,
-                               const std::string& key,
-                               const std::string& payload);
+    tl::expected<void, ErrorCode> PersistSegmentOpForHA(
+        const char* why, OrderedOpLogWriter::Reservation&& reservation,
+        const OpLogEntry& entry, DurableFinalizeCallback callback = nullptr);
 
     /**
      * Appends a REMOVE entry for the key, without waiting for it to become

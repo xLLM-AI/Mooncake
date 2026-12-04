@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -53,12 +54,15 @@ class TransferExecutorBase {
         std::shared_ptr<TransferMetadata> metadata;
         std::vector<std::string> local_adxl_engine_names;
         std::vector<aclrtContext> local_engine_contexts;
+        std::vector<int32_t> local_engine_device_ids;
+        int32_t base_port = 20000;
         int32_t connect_timeout = 10000;
         int32_t transfer_timeout = 10000;
         bool use_async_transfer = false;
         bool auto_connect = false;
         bool use_short_connection = false;
-        bool use_buffer_pool = false;
+        std::string buffer_pool = "0:0";
+        std::optional<std::string> local_comm_res;
         bool agent_mode = false;
         bool roce_mode = false;
         bool use_fabric_mem = false;
@@ -92,11 +96,21 @@ class TransferExecutorBase {
     const std::vector<aclrtContext>& getLocalEngineContexts() const {
         return local_engine_contexts_;
     }
-    bool getUseBufferPool() const { return params_.use_buffer_pool; }
+    bool getUseBufferPool() const { return params_.buffer_pool != "0:0"; }
 
     static void ParseExecutorEnvIntoInitParams(InitParams& params);
 
    protected:
+    struct IoAdmission {
+        std::vector<std::shared_ptr<Transport::BatchDesc>> owners;
+        std::vector<std::shared_lock<std::shared_mutex>> locks;
+        bool admitted = false;
+    };
+    static bool isIoAdmissionClosed(
+        const std::vector<Transport::Slice*>& slices);
+    static IoAdmission acquireIoAdmission(
+        const std::vector<Transport::Slice*>& slices);
+
     int initEngines();
     void cleanupConnections();
     void finalizeEngines();

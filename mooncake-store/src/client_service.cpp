@@ -34,6 +34,7 @@
 #include <vector>
 #include <ylt/struct_json/json_reader.h>
 
+#include "common.h"
 #include "transfer_engine.h"
 #include "topology.h"
 #include "transfer_task.h"
@@ -72,6 +73,20 @@ std::optional<size_t> GetTransportRegistrationLimit(
 
 namespace {
 
+ObjectMeta MakeWriteMeta(const std::string& key,
+                         std::optional<uint64_t> checksum,
+                         const std::vector<Replica::Descriptor>& replicas) {
+    ObjectMeta meta{key, checksum};
+    if (!replicas.empty() && replicas.front().write_attempt) {
+        meta.write_attempt = *replicas.front().write_attempt;
+    }
+    return meta;
+}
+
+bool HasWriteAttempt(const std::vector<Replica::Descriptor>& replicas) {
+    return !replicas.empty() && replicas.front().write_attempt.has_value();
+}
+
 constexpr size_t kObjectChecksumD2HChunkSize = 8 * 1024 * 1024;
 constexpr auto kInitialLeaderReadyTimeout = std::chrono::seconds(30);
 
@@ -104,7 +119,13 @@ int GetCurrentNumaSocketId() {
     if (cpu < 0) {
         return 0;
     }
-    int node = numa_node_of_cpu(cpu);
+    // numa_node_of_cpu() fills libnuma's per-node cpumask cache on first use;
+    // see numaNodeCpuCacheMutex().
+    int node;
+    {
+        std::lock_guard<std::mutex> guard(numaNodeCpuCacheMutex());
+        node = numa_node_of_cpu(cpu);
+    }
     return node < 0 ? 0 : node;
 #else
     // libnuma is Linux-only; default to socket 0 elsewhere.
@@ -455,6 +476,54 @@ FinalizeDecision DetermineFinalizeDecision(
     }
     return slice_size;
 }
+
+namespace {
+
+// Share byte budgeting and staging lifetime between grouped GET and PUT.
+// Keep the non-staged fast path asynchronous and submit those groups intact.
+template <typename Group, typename Deadline, typename Consume>
+void SubmitStoreGroup(TransferSubmitter& submitter, Group& group,
+                      TransferRequest::OpCode opcode, TransferIntent intent,
+                      std::optional<size_t> capacity, Deadline deadline_for,
+                      Consume consume) {
+    if (!capacity) {
+        consume(0, group.replicas.size(),
+                submitter.submit_batch(group.replicas, group.slices, opcode,
+                                       intent, group.deadline),
+                ErrorCode::TRANSFER_FAIL);
+        return;
+    }
+    for (size_t begin = 0; begin < group.replicas.size();) {
+        if (CalculateSliceSize(group.slices[begin]) > *capacity) {
+            consume(begin, begin + 1, std::nullopt, ErrorCode::BUFFER_OVERFLOW);
+            ++begin;
+            continue;
+        }
+        size_t end = begin;
+        size_t available = *capacity;
+        auto deadline = std::chrono::steady_clock::time_point::max();
+        std::vector<Replica::Descriptor> replicas;
+        std::vector<std::vector<Slice>> slices;
+        for (; end < group.replicas.size(); ++end) {
+            const size_t size = CalculateSliceSize(group.slices[end]);
+            if (size > available) break;
+            available -= size;
+            deadline = std::min(deadline, deadline_for(end));
+            replicas.push_back(group.replicas[end]);
+            slices.emplace_back(std::move(group.slices[end]));
+        }
+        auto future =
+            submitter.submit_batch(replicas, slices, opcode, intent, deadline);
+        // Terminal local status releases confirmed staging; the SDK keeps
+        // unconfirmed staging isolated. Do not submit a second live chunk.
+        const ErrorCode result =
+            future ? future->get() : ErrorCode::TRANSFER_FAIL;
+        consume(begin, end, future, result);
+        begin = end;
+    }
+}
+
+}  // namespace
 
 Client::Client(const std::string& local_hostname,
                const std::string& metadata_connstring,
@@ -1362,6 +1431,35 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     return client;
 }
 
+bool Client::UsesOwnedStoreTransfers() const {
+    return transfer_submitter_ &&
+           transfer_submitter_->usesOwnedStoreTransfers();
+}
+
+bool Client::EnableClassicRdmaHostBufferStaging() {
+    return transfer_submitter_ &&
+           transfer_submitter_->enableClassicRdmaHostBufferStaging();
+}
+
+std::chrono::steady_clock::time_point Client::StoreReadDeadline(
+    const QueryResult& query) const {
+    // The master grants the normal read window plus a fallback tail. Do not
+    // spend the tail on queued work, even when cancel/release is undelivered.
+    if (!UsesOwnedStoreTransfers()) return query.lease_timeout;
+    // No new admission against an old master that did not allocate a tail.
+    return query.transfer_deadline.value_or(
+        std::chrono::steady_clock::time_point::min());
+}
+
+std::chrono::steady_clock::time_point Client::StoreWriteDeadline(
+    const Replica::Descriptor& replica,
+    std::chrono::steady_clock::time_point started) const {
+    if (!UsesOwnedStoreTransfers() || !replica.is_memory_replica())
+        return std::chrono::steady_clock::time_point::max();
+    const auto& ttl = replica.get_memory_descriptor().write_admission_ttl_ms;
+    return started + std::chrono::milliseconds(ttl.value_or(0));
+}
+
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           std::vector<Slice>& slices) {
     auto query_result = Query(object_key);
@@ -1438,14 +1536,19 @@ tl::expected<QueryResult, ErrorCode> Client::Query(
     const std::string& object_key) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto result = master_client_.GetReplicaList(object_key);
+    auto result = master_client_.GetReplicaList(
+        object_key, master_client_.tenant_id(), UsesOwnedStoreTransfers());
     if (!result) {
         return tl::unexpected(result.error());
     }
     return tl::expected<QueryResult, ErrorCode>(
         tl::in_place, std::move(result.value().replicas),
         start_time + std::chrono::milliseconds(result.value().lease_ttl_ms),
-        result.value().object_checksum, result.value().resolved_tenant_id);
+        result.value().object_checksum, result.value().resolved_tenant_id,
+        result.value().transfer_ttl_ms.has_value()
+            ? std::optional(start_time + std::chrono::milliseconds(
+                                             *result.value().transfer_ttl_ms))
+            : std::nullopt);
 }
 
 tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
@@ -1471,7 +1574,8 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
     const std::vector<std::string>& object_keys, const std::string& tenant_id) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id);
+    auto response = master_client_.BatchGetReplicaList(
+        object_keys, tenant_id, UsesOwnedStoreTransfers());
 
     // Check if we got the expected number of responses
     if (response.size() != object_keys.size()) {
@@ -1494,7 +1598,12 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
                 start_time +
                     std::chrono::milliseconds(response[i].value().lease_ttl_ms),
                 response[i].value().object_checksum,
-                response[i].value().resolved_tenant_id);
+                response[i].value().resolved_tenant_id,
+                response[i].value().transfer_ttl_ms.has_value()
+                    ? std::optional(start_time +
+                                    std::chrono::milliseconds(
+                                        *response[i].value().transfer_ttl_ms))
+                    : std::nullopt);
         } else {
             results.emplace_back(tl::unexpected(response[i].error()));
         }
@@ -1653,7 +1762,12 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
     if (replica.is_dfs_replica()) {
         err = ReadDfsReplica(object_key, replica, slices);
     } else {
-        err = TransferRead(replica, slices);
+        if (replica.is_memory_replica() && UsesOwnedStoreTransfers() &&
+            std::chrono::steady_clock::now() >= StoreReadDeadline(query_result))
+            err = ErrorCode::LEASE_EXPIRED;
+        else
+            err = TransferRead(replica, slices, TransferIntent::kForegroundGet,
+                               StoreReadDeadline(query_result));
     }
 
     // Release the cache block after transfer completes (memcpy is done)
@@ -1729,7 +1843,11 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
     }
 
     auto t0_get = std::chrono::steady_clock::now();
-    err = TransferReadRange(replica, slices, src_offset);
+    const auto deadline = StoreReadDeadline(query_result);
+    if (UsesOwnedStoreTransfers() &&
+        std::chrono::steady_clock::now() >= deadline)
+        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+    err = TransferReadRange(replica, slices, src_offset, deadline);
     auto us_get = std::chrono::duration_cast<std::chrono::microseconds>(
                       std::chrono::steady_clock::now() - t0_get)
                       .count();
@@ -1810,6 +1928,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         std::vector<Replica::Descriptor> replicas;
         std::vector<std::vector<Slice>> slices;
         std::vector<bool> cache_used;
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max();
     };
     std::unordered_map<std::string, TargetReadGroup> target_groups;
     std::vector<DfsReadRequest> dfs_read_requests;
@@ -1847,6 +1967,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             continue;
         }
 
+        const auto deadline = StoreReadDeadline(query_result);
+        if (replica.is_memory_replica() && UsesOwnedStoreTransfers() &&
+            std::chrono::steady_clock::now() >= deadline) {
+            results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+            continue;
+        }
         bool cache_used = false;
         if (hot_cache_ && replica.is_memory_replica()) {
             cache_used = RedirectToHotCache(key, replica);
@@ -1897,11 +2023,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             group.replicas.push_back(replica);
             group.slices.push_back(slices_it->second);
             group.cache_used.push_back(cache_used);
+            group.deadline = std::min(group.deadline, deadline);
             continue;
         } else {
             future = transfer_submitter_->submit(
                 replica, slices_it->second, TransferRequest::READ, nullptr, 0,
-                TransferIntent::kForegroundGet);
+                TransferIntent::kForegroundGet, deadline);
         }
         if (!future) {
             // Release cache block if submit failed
@@ -1921,28 +2048,41 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                                        cache_used);
     }
 
+    const bool owned_reads = transfer_submitter_->usesOwnedStoreBuffers();
+    if (owned_reads) {
+        // Return staging from earlier per-key reads before submitting a
+        // capacity-sized chunk. Only one protected endpoint chunk is live
+        // here, so a large batch does not reserve its entire byte footprint.
+        for (auto& item : pending_transfers) std::get<2>(item).get();
+    }
+    const auto capacity =
+        owned_reads
+            ? std::optional(TransferSubmitter::storeStagingCapacityBytes())
+            : std::nullopt;
     for (auto& [endpoint, group] : target_groups) {
-        auto future = transfer_submitter_->submit_batch(
-            group.replicas, group.slices, TransferRequest::READ,
-            TransferIntent::kForegroundGet);
-        for (size_t j = 0; j < group.indexes.size(); ++j) {
-            const size_t index = group.indexes[j];
-            const auto& key = object_keys[index];
-            if (!future) {
-                if (hot_cache_ && group.cache_used[j]) {
-                    hot_cache_->ReleaseHotKey(key);
+        SubmitStoreGroup(
+            *transfer_submitter_, group, TransferRequest::READ,
+            TransferIntent::kForegroundGet, capacity,
+            [&](size_t) { return group.deadline; },
+            [&](size_t begin, size_t end,
+                const std::optional<TransferFuture>& future, ErrorCode error) {
+                for (size_t j = begin; j < end; ++j) {
+                    const size_t index = group.indexes[j];
+                    const auto& key = object_keys[index];
+                    if (future) {
+                        pending_transfers.emplace_back(
+                            index, key, future->share(), group.replicas[j],
+                            group.cache_used[j]);
+                        continue;
+                    }
+                    if (hot_cache_ && group.cache_used[j])
+                        hot_cache_->ReleaseHotKey(key);
+                    LOG(ERROR)
+                        << "Store batch read rejected, key=" << key
+                        << ", endpoint=" << endpoint << ", error=" << error;
+                    results[index] = tl::unexpected(error);
                 }
-                LOG(ERROR) << "Failed to submit batch transfer to " << endpoint
-                           << " for key: " << key;
-                results[index] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
-                continue;
-            }
-            pending_transfers.emplace_back(index, key, future->share(),
-                                           group.replicas[j],
-                                           group.cache_used[j]);
-        }
-        VLOG(1) << "Submitted batch read of " << group.indexes.size()
-                << " keys from " << endpoint;
+            });
     }
 
     if (!dfs_read_requests.empty()) {
@@ -2134,6 +2274,7 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     }
 
     ReplicateConfig client_cfg = AttachHostId(config);
+    if (UsesOwnedStoreTransfers()) client_cfg.fence_write_attempt = true;
     AttachHcaAffinity(client_cfg, slices);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -2144,6 +2285,7 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     }
 
     // Start put operation
+    const auto started = std::chrono::steady_clock::now();
     auto start_result = master_client_.PutStart(key, slice_lengths, client_cfg);
     if (!start_result &&
         start_result.error() == ErrorCode::OBJECT_ALREADY_EXISTS &&
@@ -2176,6 +2318,11 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         return tl::unexpected(err);
     }
 
+    const auto write = MakeWriteMeta(key, object_checksum, *start_result);
+    if (UsesOwnedStoreTransfers() && !write.write_attempt) {
+        LOG(ERROR) << "master did not grant a protected write attempt: " << key;
+        return tl::unexpected(ErrorCode::INVALID_WRITE);
+    }
     ReplicaTransferSummary transfer_summary;
     for (const auto& replica : start_result.value()) {
         transfer_summary.RecordAllocatedReplica(replica);
@@ -2193,7 +2340,10 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
             if (replica.is_disk_replica()) {
                 // Store to local file if storage backend is available
                 auto disk_descriptor = replica.get_disk_descriptor();
-                PutToLocalFile(key, slices, disk_descriptor);
+                PutToLocalFile(key, slices, disk_descriptor,
+                               replica.write_attempt
+                                   ? std::optional(*replica.write_attempt)
+                                   : std::nullopt);
                 break;  // Only one disk replica is needed
             }
         }
@@ -2205,7 +2355,9 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
             const auto replica_type = replica.is_memory_replica()
                                           ? ReplicaType::MEMORY
                                           : ReplicaType::NOF_SSD;
-            ErrorCode transfer_err = TransferWrite(replica, slices);
+            ErrorCode transfer_err =
+                TransferWrite(replica, slices, TransferIntent::kUnspecified,
+                              StoreWriteDeadline(replica, started));
             if (transfer_err != ErrorCode::OK) {
                 transfer_summary.RecordFailure(replica_type, transfer_err);
                 continue;
@@ -2258,8 +2410,8 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         DetermineFinalizeDecision(client_cfg, transfer_summary);
 
     if (finalize_decision.end_type.has_value()) {
-        auto end_result = master_client_.PutEnd(
-            ObjectMeta{key, object_checksum}, *finalize_decision.end_type);
+        auto end_result =
+            master_client_.PutEnd(write, *finalize_decision.end_type);
         if (!end_result) {
             ErrorCode err = end_result.error();
             LOG(ERROR) << "Failed to end put operation: " << err;
@@ -2269,7 +2421,10 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
 
     if (finalize_decision.revoke_type.has_value()) {
         auto revoke_result =
-            master_client_.PutRevoke(key, *finalize_decision.revoke_type);
+            write.write_attempt
+                ? master_client_.RevokeWriteAttempt(
+                      write, *finalize_decision.revoke_type)
+                : master_client_.PutRevoke(key, *finalize_decision.revoke_type);
         if (!revoke_result) {
             LOG(ERROR) << "Failed to revoke put operation";
             return tl::unexpected(revoke_result.error());
@@ -2924,6 +3079,7 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     }
 
     ReplicateConfig client_cfg = AttachHostId(config);
+    if (UsesOwnedStoreTransfers()) client_cfg.fence_write_attempt = true;
     AttachHcaAffinity(client_cfg, slices);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -2934,6 +3090,7 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     }
 
     // Start upsert operation
+    const auto started = std::chrono::steady_clock::now();
     auto start_result =
         master_client_.UpsertStart(key, slice_lengths, client_cfg);
     if (!start_result) {
@@ -2948,6 +3105,11 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
         return tl::unexpected(err);
     }
 
+    const auto write = MakeWriteMeta(key, object_checksum, *start_result);
+    if (UsesOwnedStoreTransfers() && !write.write_attempt) {
+        LOG(ERROR) << "master did not grant a protected write attempt: " << key;
+        return tl::unexpected(ErrorCode::INVALID_WRITE);
+    }
     ReplicaTransferSummary transfer_summary;
     for (const auto& replica : start_result.value()) {
         transfer_summary.RecordAllocatedReplica(replica);
@@ -2963,7 +3125,10 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
             const auto& replica = *it;
             if (replica.is_disk_replica()) {
                 auto disk_descriptor = replica.get_disk_descriptor();
-                PutToLocalFile(key, slices, disk_descriptor);
+                PutToLocalFile(key, slices, disk_descriptor,
+                               replica.write_attempt
+                                   ? std::optional(*replica.write_attempt)
+                                   : std::nullopt);
                 break;
             }
         }
@@ -2975,7 +3140,9 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
             const auto replica_type = replica.is_memory_replica()
                                           ? ReplicaType::MEMORY
                                           : ReplicaType::NOF_SSD;
-            ErrorCode transfer_err = TransferWrite(replica, slices);
+            ErrorCode transfer_err =
+                TransferWrite(replica, slices, TransferIntent::kUnspecified,
+                              StoreWriteDeadline(replica, started));
             if (transfer_err != ErrorCode::OK) {
                 transfer_summary.RecordFailure(replica_type, transfer_err);
                 continue;
@@ -3027,8 +3194,8 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
         DetermineFinalizeDecision(client_cfg, transfer_summary);
     if (finalize_decision.end_type.has_value()) {
         if (before_upsert_end_for_test_) before_upsert_end_for_test_();
-        auto end_result = master_client_.UpsertEnd(
-            ObjectMeta{key, object_checksum}, *finalize_decision.end_type);
+        auto end_result =
+            master_client_.UpsertEnd(write, *finalize_decision.end_type);
         if (!end_result) {
             ErrorCode err = end_result.error();
             LOG(ERROR) << "Failed to end upsert operation: " << err;
@@ -3036,8 +3203,11 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
         }
     }
     if (finalize_decision.revoke_type.has_value()) {
-        auto revoke_result =
-            master_client_.UpsertRevoke(key, *finalize_decision.revoke_type);
+        auto revoke_result = write.write_attempt
+                                 ? master_client_.RevokeWriteAttempt(
+                                       write, *finalize_decision.revoke_type)
+                                 : master_client_.UpsertRevoke(
+                                       key, *finalize_decision.revoke_type);
         if (!revoke_result) {
             LOG(ERROR) << "Failed to revoke upsert operation";
             return tl::unexpected(revoke_result.error());
@@ -3090,6 +3260,7 @@ class PutOperation {
     std::string key;
     std::vector<Slice> slices;
     std::optional<uint64_t> object_checksum;
+    std::chrono::steady_clock::time_point started;
     std::vector<std::vector<Slice>> batched_slices;
 
     // Enhanced state tracking
@@ -3164,11 +3335,29 @@ class PutOperation {
         return config;
     }
 
-    void RecordAllocatedReplicas() {
+    bool AcceptAllocation(std::vector<Replica::Descriptor> allocation,
+                          const ReplicateConfig& config) {
+        if (config.fence_write_attempt.value_or(false) &&
+            !HasWriteAttempt(allocation)) {
+            replicas.clear();  // Do not finalize an unfenced write.
+            SetTerminalError(ErrorCode::INVALID_WRITE,
+                             PutOperationState::MASTER_FAILED,
+                             "Master did not grant a protected write attempt");
+            return false;
+        }
+        replicas = std::move(allocation);
         transfer_summary = ReplicaTransferSummary{};
         for (const auto& replica : replicas) {
             transfer_summary.RecordAllocatedReplica(replica);
         }
+        if (!HasExpectedReplicaAllocation(config, transfer_summary)) {
+            SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
+                             PutOperationState::MASTER_FAILED,
+                             "Allocated replicas do not satisfy "
+                             "requested replica policy");
+            return false;
+        }
+        return true;
     }
 
     bool IsResolved() const { return state != PutOperationState::PENDING; }
@@ -3177,6 +3366,21 @@ class PutOperation {
         return state == PutOperationState::SUCCESS && result.has_value();
     }
 };
+
+namespace {
+
+std::vector<ObjectMeta> MakeBatchRevokeMetas(
+    const std::vector<PutOperation>& ops, const std::vector<size_t>& indices) {
+    std::vector<ObjectMeta> writes;
+    writes.reserve(indices.size());
+    for (const auto index : indices) {
+        const auto& op = ops[index];
+        writes.emplace_back(MakeWriteMeta(op.key, std::nullopt, op.replicas));
+    }
+    return writes;
+}
+
+}  // namespace
 
 std::vector<PutOperation> Client::CreatePutOperations(
     const std::vector<ObjectKey>& keys,
@@ -3315,19 +3519,19 @@ void Client::healDanglingLocalDiskBatchStarts(
             }
             continue;
         }
-        op.replicas = std::move(retry_responses[r].value());
-        op.RecordAllocatedReplicas();
-        if (!HasExpectedReplicaAllocation(config, op.transfer_summary)) {
-            op.SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
-                                PutOperationState::MASTER_FAILED,
-                                "Allocated replicas do not satisfy "
-                                "requested replica policy");
-        }
+        op.AcceptAllocation(std::move(retry_responses[r].value()), config);
     }
 }
 
 void Client::StartBatchPut(std::vector<PutOperation>& ops,
-                           const ReplicateConfig& base_config) {
+                           const ReplicateConfig& input_config,
+                           bool allow_write_attempt) {
+    auto base_config = input_config;
+    if (!allow_write_attempt) {
+        base_config.fence_write_attempt.reset();
+    } else if (UsesOwnedStoreTransfers()) {
+        base_config.fence_write_attempt = true;
+    }
     std::vector<std::string> keys;
     std::vector<std::vector<uint64_t>> slice_lengths;
     std::vector<size_t> active_indices;
@@ -3374,6 +3578,8 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
         active_config = base_config.ForKeySubset(active_indices);
     }
     const auto& config = active_config ? *active_config : base_config;
+    const auto started = std::chrono::steady_clock::now();
+    for (auto index : active_indices) ops[index].started = started;
     auto start_responses =
         master_client_.BatchPutStart(keys, slice_lengths, config);
 
@@ -3407,18 +3613,8 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
             op.SetTerminalError(start_responses[i].error(),
                                 PutOperationState::MASTER_FAILED,
                                 "Master failed to start put operation");
-        } else {
-            op.replicas = std::move(start_responses[i].value());
-            op.RecordAllocatedReplicas();
-            if (!HasExpectedReplicaAllocation(config, op.transfer_summary)) {
-                op.SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
-                                    PutOperationState::MASTER_FAILED,
-                                    "Allocated replicas do not satisfy "
-                                    "requested replica policy");
-                continue;
-            }
-            // Operation continues to next stage - result remains INTERNAL_ERROR
-            // until fully successful
+        } else if (op.AcceptAllocation(std::move(start_responses[i].value()),
+                                       config)) {
             VLOG(1) << "Successfully started put for key " << op.key << " with "
                     << op.replicas.size() << " replicas";
         }
@@ -3437,7 +3633,9 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
 }
 
 void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
-                              const ReplicateConfig& base_config) {
+                              const ReplicateConfig& input_config) {
+    auto base_config = input_config;
+    if (UsesOwnedStoreTransfers()) base_config.fence_write_attempt = true;
     std::vector<std::string> keys;
     std::vector<std::vector<uint64_t>> slice_lengths;
     std::vector<size_t> active_indices;
@@ -3484,6 +3682,8 @@ void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
         active_config = base_config.ForKeySubset(active_indices);
     }
     const auto& config = active_config ? *active_config : base_config;
+    const auto started = std::chrono::steady_clock::now();
+    for (auto index : active_indices) ops[index].started = started;
     auto start_responses =
         master_client_.BatchUpsertStart(keys, slice_lengths, config);
 
@@ -3508,16 +3708,8 @@ void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
             op.SetTerminalError(start_responses[i].error(),
                                 PutOperationState::MASTER_FAILED,
                                 "Master failed to start upsert operation");
-        } else {
-            op.replicas = std::move(start_responses[i].value());
-            op.RecordAllocatedReplicas();
-            if (!HasExpectedReplicaAllocation(config, op.transfer_summary)) {
-                op.SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
-                                    PutOperationState::MASTER_FAILED,
-                                    "Allocated replicas do not satisfy "
-                                    "requested replica policy");
-                continue;
-            }
+        } else if (op.AcceptAllocation(std::move(start_responses[i].value()),
+                                       config)) {
             VLOG(1) << "Successfully started upsert for key " << op.key
                     << " with " << op.replicas.size() << " replicas";
         }
@@ -3547,8 +3739,33 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
         std::vector<Replica::Descriptor> replicas;
         std::vector<std::vector<Slice>> slices;
         std::vector<PutOperation*> ops;
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max();
     };
     std::unordered_map<std::string, TargetWriteGroup> target_groups;
+    const auto capacity =
+        transfer_submitter_->usesOwnedStoreBuffers()
+            ? std::optional(TransferSubmitter::storeStagingCapacityBytes())
+            : std::nullopt;
+    // Ungrouped writes use individual batches, but they still share one
+    // staging pool. Drain a bounded wave before admitting more staged bytes.
+    std::vector<std::pair<PutOperation*, TransferFuture>> staged_writes;
+    size_t staged_bytes = 0;
+    const auto drain_staged = [&] {
+        for (auto& [op, future] : staged_writes) {
+            const ErrorCode result = future.get();
+            if (result == ErrorCode::OK) {
+                op->transfer_summary.RecordSuccess(ReplicaType::MEMORY);
+            } else {
+                op->transfer_summary.RecordFailure(ReplicaType::MEMORY, result);
+                op->AppendFailureContext("Staged store write failed");
+            }
+        }
+        // Retired buffers return to the pool; uncertain I/O remains owned by
+        // the SDK, so resetting this wave's budget is not a reuse proof.
+        staged_writes.clear();
+        staged_bytes = 0;
+    };
 
     for (auto& op : ops) {
         // Skip operations that already failed in previous stages
@@ -3572,7 +3789,10 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 const auto& replica = *it;
                 if (replica.is_disk_replica()) {
                     auto disk_descriptor = replica.get_disk_descriptor();
-                    PutToLocalFile(op.key, op.slices, disk_descriptor);
+                    PutToLocalFile(op.key, op.slices, disk_descriptor,
+                                   replica.write_attempt
+                                       ? std::optional(*replica.write_attempt)
+                                       : std::nullopt);
                     break;  // Only one disk replica is needed
                 }
             }
@@ -3592,12 +3812,31 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 group.replicas.push_back(replica);
                 group.slices.push_back(op.slices);
                 group.ops.push_back(&op);
+                group.deadline = std::min(
+                    group.deadline, StoreWriteDeadline(replica, op.started));
                 continue;
             }
             if (replica.is_memory_replica() || replica.is_nof_replica()) {
                 const auto replica_type = replica.is_memory_replica()
                                               ? ReplicaType::MEMORY
                                               : ReplicaType::NOF_SSD;
+                const bool needs_staging =
+                    capacity && replica.is_memory_replica() &&
+                    !transfer_submitter_->canUseLocalMemcpy(
+                        replica.get_memory_descriptor()
+                            .buffer_descriptor.transport_endpoint_);
+                const size_t bytes =
+                    needs_staging ? CalculateSliceSize(op.slices) : 0;
+                if (needs_staging) {
+                    if (bytes > *capacity) {
+                        op.transfer_summary.RecordFailure(
+                            replica_type, ErrorCode::BUFFER_OVERFLOW);
+                        op.AppendFailureContext(
+                            "Store object exceeds staging capacity");
+                        continue;
+                    }
+                    if (bytes > *capacity - staged_bytes) drain_staged();
+                }
                 std::optional<TransferFuture> submit_result;
                 if (replica.is_nof_replica()) {
                     auto contiguous_range = GetContiguousSliceRange(op.slices);
@@ -3618,7 +3857,8 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 } else {
                     submit_result = transfer_submitter_->submit(
                         replica, op.slices, TransferRequest::WRITE, nullptr, 0,
-                        TransferIntent::kUnspecified);
+                        TransferIntent::kUnspecified,
+                        StoreWriteDeadline(replica, op.started));
                 }
 
                 if (!submit_result) {
@@ -3631,8 +3871,13 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                     continue;
                 }
 
-                op.pending_transfers.emplace_back(
-                    replica_type, std::move(submit_result.value()));
+                if (needs_staging) {
+                    staged_writes.emplace_back(&op, std::move(*submit_result));
+                    staged_bytes += bytes;
+                } else {
+                    op.pending_transfers.emplace_back(
+                        replica_type, std::move(*submit_result));
+                }
             }
         }
 
@@ -3640,23 +3885,36 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 << " transfers for key " << op.key;
     }
 
+    drain_staged();
     for (auto& [endpoint, group] : target_groups) {
-        auto submit_result = transfer_submitter_->submit_batch(
-            group.replicas, group.slices, TransferRequest::WRITE,
-            TransferIntent::kUnspecified);
-        for (auto* op : group.ops) {
-            if (!submit_result) {
-                op->transfer_summary.RecordFailure(ReplicaType::MEMORY,
-                                                   ErrorCode::TRANSFER_FAIL);
-                op->AppendFailureContext("Failed to submit batch transfer to " +
-                                         endpoint);
-                continue;
-            }
-            op->pending_transfers.emplace_back(ReplicaType::MEMORY,
-                                               submit_result->share());
-        }
-        VLOG(1) << "Submitted batch write of " << group.ops.size()
-                << " replicas to " << endpoint;
+        const auto staged =
+            capacity && !transfer_submitter_->canUseLocalMemcpy(endpoint)
+                ? capacity
+                : std::nullopt;
+        SubmitStoreGroup(
+            *transfer_submitter_, group, TransferRequest::WRITE,
+            TransferIntent::kUnspecified, staged,
+            [&](size_t i) {
+                return StoreWriteDeadline(group.replicas[i],
+                                          group.ops[i]->started);
+            },
+            [&](size_t begin, size_t end,
+                const std::optional<TransferFuture>& future, ErrorCode result) {
+                for (size_t i = begin; i < end; ++i) {
+                    auto& op = *group.ops[i];
+                    if (future && !staged) {
+                        op.pending_transfers.emplace_back(ReplicaType::MEMORY,
+                                                          future->share());
+                    } else if (result == ErrorCode::OK) {
+                        op.transfer_summary.RecordSuccess(ReplicaType::MEMORY);
+                    } else {
+                        op.transfer_summary.RecordFailure(ReplicaType::MEMORY,
+                                                          result);
+                        op.AppendFailureContext(
+                            "Store write batch failed for " + endpoint);
+                    }
+                }
+            });
     }
 }
 
@@ -3996,8 +4254,9 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         std::vector<ObjectMeta> object_metas;
         object_metas.reserve(group.indices.size());
         for (size_t i = 0; i < group.indices.size(); ++i) {
-            object_metas.emplace_back(ObjectMeta{
-                group.keys[i], ops[group.indices[i]].object_checksum});
+            const auto& op = ops[group.indices[i]];
+            object_metas.emplace_back(
+                MakeWriteMeta(op.key, op.object_checksum, op.replicas));
         }
         auto responses = master_client_.BatchPutEnd(object_metas, replica_type);
         if (responses.size() != group.keys.size()) {
@@ -4025,8 +4284,13 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         if (group.keys.empty()) {
             return;
         }
-        auto responses =
-            master_client_.BatchPutRevoke(group.keys, replica_type);
+        std::vector<tl::expected<void, ErrorCode>> responses;
+        if (UsesOwnedStoreTransfers()) {
+            responses = master_client_.BatchRevokeWriteAttempts(
+                MakeBatchRevokeMetas(ops, group.indices), replica_type);
+        } else {
+            responses = master_client_.BatchPutRevoke(group.keys, replica_type);
+        }
         if (responses.size() != group.keys.size()) {
             for (size_t idx : group.indices) {
                 finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
@@ -4122,7 +4386,7 @@ void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
                                          op.transfer_summary) &&
             AllAllocatedTransfersSucceeded(op.transfer_summary)) {
             successful_object_metas.emplace_back(
-                ObjectMeta{op.key, op.object_checksum});
+                MakeWriteMeta(op.key, op.object_checksum, op.replicas));
             successful_indices.emplace_back(i);
             continue;
         }
@@ -4187,7 +4451,13 @@ void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
 
     // Process failed operations that need cleanup
     if (!failed_keys.empty()) {
-        auto revoke_responses = master_client_.BatchUpsertRevoke(failed_keys);
+        std::vector<tl::expected<void, ErrorCode>> revoke_responses;
+        if (UsesOwnedStoreTransfers()) {
+            revoke_responses = master_client_.BatchRevokeWriteAttempts(
+                MakeBatchRevokeMetas(ops, failed_indices), ReplicaType::ALL);
+        } else {
+            revoke_responses = master_client_.BatchUpsertRevoke(failed_keys);
+        }
         if (revoke_responses.size() != failed_keys.size()) {
             LOG(ERROR) << "BatchUpsertRevoke response size mismatch: expected "
                        << failed_keys.size() << ", got "
@@ -4447,7 +4717,9 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
         batched_slices[i] = {Slice{nullptr, object_sizes[i]}};
     }
     std::vector<PutOperation> ops = CreatePutOperations(keys, batched_slices);
-    StartBatchPut(ops, client_cfg);
+    // Range sessions may use native scatter and key-only finalization. Do not
+    // negotiate the foreground staged-write protocol for that path.
+    StartBatchPut(ops, client_cfg, /*allow_write_attempt=*/false);
 
     for (size_t i = 0; i < ops.size(); ++i) {
         if (ops[i].IsResolved()) {
@@ -5456,8 +5728,11 @@ ErrorCode Client::PrepareStorageBackend(const std::string& storage_root_dir,
 
 void Client::PutToLocalFile(const std::string& key,
                             const std::vector<Slice>& slices,
-                            const DiskDescriptor& disk_descriptor) {
+                            const DiskDescriptor& disk_descriptor,
+                            std::optional<UUID> write_attempt) {
     if (!storage_backend_) return;
+    ObjectMeta write{key, std::nullopt};
+    if (write_attempt) write.write_attempt = *write_attempt;
 
     size_t total_size = 0;
     for (const auto& slice : slices) {
@@ -5488,7 +5763,10 @@ void Client::PutToLocalFile(const std::string& key,
                 pinned_buffer_pool_->Release(std::move(buf));
                 // Must revoke to avoid phantom replica in master
                 auto revoke_result =
-                    master_client_.PutRevoke(key, ReplicaType::DISK);
+                    write.write_attempt
+                        ? master_client_.RevokeWriteAttempt(write,
+                                                            ReplicaType::DISK)
+                        : master_client_.PutRevoke(key, ReplicaType::DISK);
                 if (!revoke_result) {
                     LOG(ERROR)
                         << "Failed to revoke put operation for key: " << key;
@@ -5504,7 +5782,7 @@ void Client::PutToLocalFile(const std::string& key,
 
     // Async StoreObject + PutEnd (unchanged from original)
     write_thread_pool_.enqueue([this, backend = storage_backend_, key,
-                                value = std::move(value), path] {
+                                value = std::move(value), path, write] {
         ReplicaType replica_type = ReplicaType::DISK;
         // Store the object
         auto store_result = backend->StoreObject(
@@ -5537,7 +5815,10 @@ void Client::PutToLocalFile(const std::string& key,
         if (!store_result) {
             // If storage failed, revoke the put operation
             LOG(ERROR) << "Failed to store object for key: " << key;
-            auto revoke_result = master_client_.PutRevoke(key, replica_type);
+            auto revoke_result =
+                write.write_attempt
+                    ? master_client_.RevokeWriteAttempt(write, replica_type)
+                    : master_client_.PutRevoke(key, replica_type);
             if (!revoke_result) {
                 LOG(ERROR) << "Failed to revoke put operation for key: " << key;
             }
@@ -5545,8 +5826,7 @@ void Client::PutToLocalFile(const std::string& key,
         }
 
         // If storage succeeded, end the put operation
-        auto end_result =
-            master_client_.PutEnd(ObjectMeta{key, std::nullopt}, replica_type);
+        auto end_result = master_client_.PutEnd(write, replica_type);
         if (!end_result) {
             LOG(ERROR) << "Failed to end put operation for key: " << key;
         }
@@ -5556,7 +5836,8 @@ void Client::PutToLocalFile(const std::string& key,
 ErrorCode Client::TransferData(const Replica::Descriptor& replica_descriptor,
                                std::vector<Slice>& slices,
                                TransferRequest::OpCode op_code,
-                               TransferIntent intent) {
+                               TransferIntent intent,
+                               std::chrono::steady_clock::time_point deadline) {
     if (!transfer_submitter_) {
         LOG(ERROR) << "TransferSubmitter not initialized";
         return ErrorCode::INVALID_PARAMS;
@@ -5573,8 +5854,8 @@ ErrorCode Client::TransferData(const Replica::Descriptor& replica_descriptor,
                                              op_code, contiguous_range->ptr,
                                              contiguous_range->size, intent);
     } else {
-        future = transfer_submitter_->submit(replica_descriptor, slices,
-                                             op_code, nullptr, 0, intent);
+        future = transfer_submitter_->submit(
+            replica_descriptor, slices, op_code, nullptr, 0, intent, deadline);
     }
     if (!future) {
         LOG(ERROR) << "Failed to submit transfer operation";
@@ -5588,13 +5869,14 @@ ErrorCode Client::TransferData(const Replica::Descriptor& replica_descriptor,
 
 std::optional<TransferFuture> Client::SubmitRangeRead(
     const Replica::Descriptor& replica_descriptor, std::vector<Slice>& slices,
-    uint64_t src_offset) {
+    uint64_t src_offset, std::chrono::steady_clock::time_point deadline) {
     if (!transfer_submitter_) {
         LOG(ERROR) << "TransferSubmitter not initialized";
         return std::nullopt;
     }
     return transfer_submitter_->submitRangeRead(
-        replica_descriptor, slices, src_offset, TransferIntent::kForegroundGet);
+        replica_descriptor, slices, src_offset, TransferIntent::kForegroundGet,
+        deadline);
 }
 
 std::optional<TransferFuture> Client::SubmitRangeWrite(
@@ -5850,8 +6132,9 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
 
 ErrorCode Client::TransferReadInternal(
     const Replica::Descriptor& replica_descriptor, std::vector<Slice>& slices,
-    uint64_t src_offset) {
-    auto future = SubmitRangeRead(replica_descriptor, slices, src_offset);
+    uint64_t src_offset, std::chrono::steady_clock::time_point deadline) {
+    auto future =
+        SubmitRangeRead(replica_descriptor, slices, src_offset, deadline);
     if (!future) {
         LOG(ERROR) << "Failed to submit range read operation";
         return ErrorCode::TRANSFER_FAIL;
@@ -5862,11 +6145,11 @@ ErrorCode Client::TransferReadInternal(
     return future->get();
 }
 
-ErrorCode Client::TransferWrite(const Replica::Descriptor& replica_descriptor,
-                                std::vector<Slice>& slices,
-                                TransferIntent intent) {
+ErrorCode Client::TransferWrite(
+    const Replica::Descriptor& replica_descriptor, std::vector<Slice>& slices,
+    TransferIntent intent, std::chrono::steady_clock::time_point deadline) {
     return TransferData(replica_descriptor, slices, TransferRequest::WRITE,
-                        intent);
+                        intent, deadline);
 }
 
 ErrorCode Client::TransferWriteRange(
@@ -5884,7 +6167,8 @@ ErrorCode Client::TransferWriteRange(
 
 ErrorCode Client::TransferRead(const Replica::Descriptor& replica_descriptor,
                                std::vector<Slice>& slices,
-                               TransferIntent intent) {
+                               TransferIntent intent,
+                               std::chrono::steady_clock::time_point deadline) {
     size_t total_size = 0;
     if (replica_descriptor.is_memory_replica()) {
         auto& mem_desc = replica_descriptor.get_memory_descriptor();
@@ -5915,7 +6199,7 @@ ErrorCode Client::TransferRead(const Replica::Descriptor& replica_descriptor,
     }
 
     return TransferData(replica_descriptor, slices, TransferRequest::READ,
-                        intent);
+                        intent, deadline);
 }
 
 ErrorCode Client::ReadDfsReplica(const std::string& key,
@@ -6102,8 +6386,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchReadFileReplicaRanges(
 
 ErrorCode Client::TransferReadRange(
     const Replica::Descriptor& replica_descriptor, std::vector<Slice>& slices,
-    uint64_t src_offset) {
-    return TransferReadInternal(replica_descriptor, slices, src_offset);
+    uint64_t src_offset, std::chrono::steady_clock::time_point deadline) {
+    return TransferReadInternal(replica_descriptor, slices, src_offset,
+                                deadline);
 }
 
 void Client::PollAndDispatchTasks() {

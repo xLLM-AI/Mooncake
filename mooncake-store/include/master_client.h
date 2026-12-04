@@ -206,7 +206,8 @@ class MasterClient {
     [[nodiscard]] tl::expected<GetReplicaListResponse, ErrorCode>
     GetReplicaList(const std::string& object_key);
     [[nodiscard]] tl::expected<GetReplicaListResponse, ErrorCode>
-    GetReplicaList(const std::string& object_key, const std::string& tenant_id);
+    GetReplicaList(const std::string& object_key, const std::string& tenant_id,
+                   bool reserve_transfer_tail = false);
 
     /**
      * @brief Retrieves replica lists for object keys that match a regex
@@ -230,7 +231,8 @@ class MasterClient {
     BatchGetReplicaList(const std::vector<std::string>& object_keys);
     [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& object_keys,
-                        const std::string& tenant_id);
+                        const std::string& tenant_id,
+                        bool reserve_transfer_tail = false);
 
     /**
      * @brief Read-only variants of GetReplicaList / BatchGetReplicaList.
@@ -314,6 +316,12 @@ class MasterClient {
      * @param keys Vector of object keys
      * @return ErrorCode indicating success/failure
      */
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchRevokeWriteAttempts(const std::vector<ObjectMeta>& writes,
+                             ReplicaType replica_type);
+    [[nodiscard]] tl::expected<void, ErrorCode> RevokeWriteAttempt(
+        ObjectMeta write, ReplicaType replica_type);
+
     [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const std::vector<std::string>& keys,
         ReplicaType replica_type = ReplicaType::ALL);

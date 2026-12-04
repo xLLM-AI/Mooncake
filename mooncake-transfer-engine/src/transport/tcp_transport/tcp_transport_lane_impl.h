@@ -1234,7 +1234,12 @@ void TcpTransport::startLaneSession(
             !lane->current) {
             return;
         }
-        if (!lane->socket || !lane->socket->is_open()) {
+        std::optional<TransferCancellation::Admission> admission;
+        if (lane->current->cancellation)
+            admission.emplace(lane->current->cancellation->acquireAdmission());
+        if (admission && !admission->admitted) {
+            initiation_error = "transfer cancelled before TCP lane admission";
+        } else if (!lane->socket || !lane->socket->is_open()) {
             initiation_error = "lane socket is not open";
         } else {
             // This function runs on the TCP executor. Keep construction and
