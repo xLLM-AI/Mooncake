@@ -31,8 +31,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <netinet/in.h>
 #include <set>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace mooncake;
@@ -2167,6 +2170,81 @@ TEST(StoreResourceConfigSplitTest, IsRoceModeEnabled_StoreRoceP2pHccs) {
         EXPECT_FALSE(IsRoceModeEnabled()) << "P2P TE should resolve to HCCS";
     }
     unsetenv("ASCEND_GLOBAL_RESOURCE_CONFIG");
+}
+
+// Verifies the ADXL listen-port window does not leak into the neighbouring
+// device's window. The windows are inclusive: device N owns
+// [base + N*kPortRange, base + (N+1)*kPortRange - 1]. If the upper bound is
+// computed without the final "- 1", device N can return base + (N+1)*kPortRange,
+// which is exactly the first port of device N+1 and races with it at bind time.
+//
+// The test occupies every port of device 0's window but leaves the first port
+// of device 1's window free. A correct implementation exhausts its 500 probes
+// inside the window and returns 0; a buggy one has a ~99.3% chance per run of
+// picking the free neighbour port and succeeding.
+TEST_F(AscendDirectTransportTest, AdxlPortWindowDoesNotLeakIntoNeighbourDevice) {
+    // Use a base port outside both the production ADXL default (20000) and the
+    // Linux ephemeral range (32768+), so holding these ports for the duration
+    // of the test cannot collide with a parallel test or a live service.
+    constexpr int32_t kBasePort = 30000;
+    constexpr int32_t kWindowWidth = 100;  // must match kPortRange in utils.cpp
+    const int window_first = kBasePort;
+    const int window_last = kBasePort + kWindowWidth - 1;
+    const int neighbour_port = kBasePort + kWindowWidth;
+
+    auto bindAndListen = [](int port) -> int {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            return -1;
+        }
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        // Bind INADDR_ANY to mirror FindAdxlListenPort's own bind, so the
+        // occupied range conflicts for any address family choice it makes.
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            listen(fd, 1) != 0) {
+            close(fd);
+            return -1;
+        }
+        return fd;
+    };
+
+    // Precondition: the whole window plus the neighbour port must be free,
+    // otherwise the environment (not the code under test) decides the outcome.
+    {
+        int probe = bindAndListen(neighbour_port);
+        if (probe < 0) {
+            GTEST_SKIP() << "neighbour port " << neighbour_port
+                         << " already in use in this environment";
+        }
+        close(probe);
+    }
+
+    std::vector<int> hog_fds;
+    hog_fds.reserve(kWindowWidth);
+    for (int port = window_first; port <= window_last; ++port) {
+        int fd = bindAndListen(port);
+        if (fd < 0) {
+            for (int open_fd : hog_fds) {
+                close(open_fd);
+            }
+            GTEST_SKIP() << "cannot occupy port " << port
+                         << "; environment is not a clean port range";
+        }
+        hog_fds.push_back(fd);
+    }
+
+    const uint16_t picked = FindAdxlListenPort(kBasePort, /*device_id=*/0);
+
+    for (int fd : hog_fds) {
+        close(fd);
+    }
+
+    EXPECT_EQ(picked, 0)
+        << "device 0 must not take a port outside its own window; got "
+        << picked << ", neighbour window starts at " << neighbour_port;
 }
 
 int main(int argc, char** argv) {
