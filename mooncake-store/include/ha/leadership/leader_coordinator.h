@@ -3,6 +3,7 @@
 #include <chrono>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 
 #include <ylt/util/tl/expected.hpp>
@@ -34,6 +35,17 @@ class LeaderCoordinator {
     virtual tl::expected<ViewChangeResult, ErrorCode> WaitForViewChange(
         std::optional<ViewVersionId> known_version,
         std::chrono::milliseconds timeout) = 0;
+
+    // A cancelled wait returns an unchanged, non-timeout result. Backends
+    // without an interruptible watch retain their existing bounded wait.
+    virtual tl::expected<ViewChangeResult, ErrorCode> WaitForViewChange(
+        std::optional<ViewVersionId> known_version,
+        std::chrono::milliseconds timeout, std::stop_token stop) {
+        if (stop.stop_requested()) {
+            return ViewChangeResult{};
+        }
+        return WaitForViewChange(known_version, timeout);
+    }
 
     virtual tl::expected<std::unique_ptr<LeadershipMonitorHandle>, ErrorCode>
     StartLeadershipMonitor(const LeadershipSession& session,
