@@ -36,7 +36,7 @@ constexpr int kWatchStopTimeoutMs = 5000;
 // the change means by re-reading the view.
 struct ViewChangeWatchState {
     std::mutex mutex;
-    std::condition_variable cv;
+    std::condition_variable_any cv;
     bool changed = false;
 };
 
@@ -348,6 +348,16 @@ tl::expected<ViewChangeResult, ErrorCode>
 EtcdLeaderCoordinator::WaitForViewChange(
     std::optional<ViewVersionId> known_version,
     std::chrono::milliseconds timeout) {
+    return WaitForViewChange(known_version, timeout, {});
+}
+
+tl::expected<ViewChangeResult, ErrorCode>
+EtcdLeaderCoordinator::WaitForViewChange(
+    std::optional<ViewVersionId> known_version,
+    std::chrono::milliseconds timeout, std::stop_token stop) {
+    if (stop.stop_requested()) {
+        return ViewChangeResult{};
+    }
     auto err = EnsureConnected();
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
@@ -364,6 +374,9 @@ EtcdLeaderCoordinator::WaitForViewChange(
     // concurrently.
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true) {
+        if (stop.stop_requested()) {
+            return ViewChangeResult{};
+        }
         if (timeout <= std::chrono::milliseconds::zero() ||
             std::chrono::steady_clock::now() >= deadline) {
             return ViewChangeResult{
@@ -403,6 +416,9 @@ EtcdLeaderCoordinator::WaitForViewChange(
             EtcdHelper::WaitWatchWithPrefixStopped(master_view_key_.c_str(),
                                                    master_view_key_.size(),
                                                    kWatchStopTimeoutMs);
+            if (stop.stop_requested()) {
+                return ViewChangeResult{};
+            }
             auto watch_err = EtcdHelper::WatchWithPrefixFromRevision(
                 master_view_key_.c_str(), master_view_key_.size(),
                 /*start_revision=*/0, state, &ViewChangeWatchCallback);
@@ -412,6 +428,9 @@ EtcdLeaderCoordinator::WaitForViewChange(
             }
         }
 
+        if (stop.stop_requested()) {
+            return ViewChangeResult{};
+        }
         auto current_view = ReadCurrentView();
         if (!current_view) {
             return tl::make_unexpected(current_view.error());
@@ -427,8 +446,11 @@ EtcdLeaderCoordinator::WaitForViewChange(
         if (!watching) {
             // Could not arm a watch (RPC failed, or too little time left).
             // Fall back to a short poll so a change is still picked up.
-            std::this_thread::sleep_for(
-                std::min(kViewChangeFallbackPollInterval, remaining));
+            std::unique_lock<std::mutex> lock(state->mutex);
+            state->cv.wait_for(
+                lock, stop,
+                std::min(kViewChangeFallbackPollInterval, remaining),
+                [] { return false; });
             continue;
         }
 
@@ -437,7 +459,7 @@ EtcdLeaderCoordinator::WaitForViewChange(
         // changed (re-read returns it), a timeout falls through to the deadline
         // check above and returns timed_out.
         std::unique_lock<std::mutex> lock(state->mutex);
-        state->cv.wait_for(lock, remaining,
+        state->cv.wait_for(lock, stop, remaining,
                            [state]() { return state->changed; });
     }
 }
