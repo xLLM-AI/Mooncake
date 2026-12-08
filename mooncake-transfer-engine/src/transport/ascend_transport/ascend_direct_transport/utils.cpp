@@ -753,7 +753,9 @@ uint16_t FindAdxlListenPort(int32_t base_port, int32_t device_id) {
     static std::random_device rand_gen;
     std::uniform_int_distribution rand_dist;
     const int min_port = base_port + physical_dev_id * kPortRange;
-    const int max_port = base_port + (physical_dev_id + 1) * kPortRange;
+    // max_port is an inclusive bound: subtract one so consecutive device
+    // windows touch but never overlap.
+    const int max_port = base_port + (physical_dev_id + 1) * kPortRange - 1;
     LOG(INFO) << "Find available between " << min_port << " and " << max_port;
     bool use_ipv6 = globalConfig().use_ipv6;
     int sockfd;
