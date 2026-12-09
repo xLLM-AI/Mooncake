@@ -17,6 +17,8 @@
 
 #include <glog/logging.h>
 
+#include <chrono>
+
 #include "common.h"
 #include "transfer_metadata.h"
 
@@ -71,11 +73,33 @@ TransferExecutorBase::ExecuteResult SyncTransferExecutor::execute(
         op_descs.emplace_back(op_desc);
     }
 
+    const auto started = std::chrono::steady_clock::now();
     auto status =
         engine->TransferSync(target_adxl_engine_name.c_str(), operation,
                              op_descs, params_.transfer_timeout);
 
     if (status != adxl::SUCCESS) {
+        // Disconnect and metadata-refresh retries can replace the thread-local
+        // ACL error. Record this attempt before cleanup, not only the final
+        // error reported by processSliceList(). Log only failures.
+        uint64_t total_bytes = 0;
+        for (const auto* slice : slice_list) {
+            total_bytes += slice->length;
+        }
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started)
+                .count();
+        LOG(ERROR) << "ADXL TransferSync failed, engine_idx="
+                   << local_engine_idx << ", target=" << target_adxl_engine_name
+                   << ", operation=" << static_cast<int>(operation)
+                   << ", slices=" << slice_list.size()
+                   << ", bytes=" << total_bytes
+                   << ", timeout_ms=" << params_.transfer_timeout
+                   << ", elapsed_ms=" << elapsed_ms
+                   << ", status=" << static_cast<int>(status)
+                   << ", auto_connect=" << params_.auto_connect
+                   << ", errmsg=" << aclGetRecentErrMsg();
         if (!params_.auto_connect) {
             disconnect(local_engine_idx, target_adxl_engine_name,
                        kDefaultDisconnectTime);
