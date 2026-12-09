@@ -55,6 +55,8 @@ constexpr int kTransferStatusMaxRetries = 1000;
 
 // ACL device/context are per-thread; keep the mock that way so engine worker
 // threads do not clobber the test thread's current device.
+// ACL exposes a per-thread recent error; cleanup can overwrite it.
+static thread_local const char* g_recent_acl_error = "mock acl error message";
 static thread_local int g_device_id = 0;
 static int g_device_count = 1;
 static thread_local aclrtContext g_context =
@@ -92,6 +94,7 @@ int DeviceForContext(aclrtContext context) {
 namespace mock_acl {
 void reset() {
     std::lock_guard<std::mutex> lock(g_acl_mutex);
+    g_recent_acl_error = "mock acl error message";
     g_device_id = 0;
     g_get_device_result = ACL_ERROR_NONE;
     g_device_count = 1;
@@ -294,7 +297,7 @@ aclError aclrtPointerGetAttributes(const void* ptr,
     return ACL_ERROR_NONE;
 }
 
-const char* aclGetRecentErrMsg() { return "mock acl error message"; }
+const char* aclGetRecentErrMsg() { return g_recent_acl_error; }
 
 aclError aclrtGetPhyDevIdByLogicDevId(int32_t logic_dev_id,
                                       int32_t* physical_dev_id) {
@@ -629,6 +632,7 @@ Status AdxlEngine::Disconnect(const AscendString& remote_engine,
     std::lock_guard<std::mutex> lock(g_mutex);
     g_connected.erase(std::string(remote_engine.GetString()));
     g_disconnect_count++;
+    g_recent_acl_error = "mock disconnect error";
     return SUCCESS;
 }
 
@@ -653,6 +657,9 @@ Status AdxlEngine::TransferSync(const AscendString& remote_engine,
 
     (void)operation;
     (void)op_descs;
+    if (result != adxl::SUCCESS) {
+        g_recent_acl_error = "mock transfer failure";
+    }
 
     return result;
 }
@@ -1840,6 +1847,45 @@ TEST_F(AscendDirectParallelLocalCopyTest, MultiDeviceDefersPerDeviceStreams) {
 // -----------------------------------------------------------------------------
 // Remote transfer tests (sync and async)
 // -----------------------------------------------------------------------------
+
+TEST_F(AscendDirectTransportTest,
+       RemoteTransfer_Sync_LogsOriginalErrorBeforeDisconnect) {
+    adxl_mock::set_transfer_result(adxl::FAILED);
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             "cpu:0", true, true),
+              0);
+    addRemoteSegment(transport->meta(),
+                     {1, "remote_server", "192.168.1.100", 30000});
+
+    testing::internal::CaptureStderr();
+    const auto result = runRemoteTransfer(
+        transport.get(), test_buffer_src_, 1,
+        reinterpret_cast<uint64_t>(test_buffer_dst_), kTransferBufSize);
+    const std::string logs = testing::internal::GetCapturedStderr();
+    ASSERT_TRUE(result.finished);
+    EXPECT_TRUE(result.failed);
+    EXPECT_GT(adxl_mock::get_disconnect_count(), 0);
+
+    const size_t begin = logs.find("ADXL TransferSync failed,");
+    ASSERT_NE(begin, std::string::npos);
+    const std::string attempt_log =
+        logs.substr(begin, logs.find('\n', begin) - begin);
+    EXPECT_NE(attempt_log.find("errmsg=mock transfer failure"),
+              std::string::npos);
+    EXPECT_EQ(attempt_log.find("mock disconnect error"), std::string::npos);
+    EXPECT_NE(attempt_log.find("status=" +
+                               std::to_string(static_cast<int>(adxl::FAILED))),
+              std::string::npos);
+    EXPECT_NE(attempt_log.find("engine_idx=0"), std::string::npos);
+    EXPECT_NE(attempt_log.find("target=192.168.1.100:30000"),
+              std::string::npos);
+    EXPECT_NE(attempt_log.find("slices=1"), std::string::npos);
+    EXPECT_NE(attempt_log.find("bytes=4096"), std::string::npos);
+    EXPECT_NE(attempt_log.find("timeout_ms="), std::string::npos);
+    EXPECT_NE(attempt_log.find("elapsed_ms="), std::string::npos);
+}
 
 TEST_F(AscendDirectTransportTest, RemoteTransfer_Sync_TransferFailure) {
     adxl_mock::set_transfer_result(adxl::FAILED);
@@ -3154,14 +3200,16 @@ INSTANTIATE_TEST_SUITE_P(SingleAndMultipleLegacyTasks,
 // Verifies the ADXL listen-port window does not leak into the neighbouring
 // device's window. The windows are inclusive: device N owns
 // [base + N*kPortRange, base + (N+1)*kPortRange - 1]. If the upper bound is
-// computed without the final "- 1", device N can return base + (N+1)*kPortRange,
-// which is exactly the first port of device N+1 and races with it at bind time.
+// computed without the final "- 1", device N can return base +
+// (N+1)*kPortRange, which is exactly the first port of device N+1 and races
+// with it at bind time.
 //
 // The test occupies every port of device 0's window but leaves the first port
 // of device 1's window free. A correct implementation exhausts its 500 probes
 // inside the window and returns 0; a buggy one has a ~99.3% chance per run of
 // picking the free neighbour port and succeeding.
-TEST_F(AscendDirectTransportTest, AdxlPortWindowDoesNotLeakIntoNeighbourDevice) {
+TEST_F(AscendDirectTransportTest,
+       AdxlPortWindowDoesNotLeakIntoNeighbourDevice) {
     // Use a base port outside both the production ADXL default (20000) and the
     // Linux ephemeral range (32768+), so holding these ports for the duration
     // of the test cannot collide with a parallel test or a live service.
