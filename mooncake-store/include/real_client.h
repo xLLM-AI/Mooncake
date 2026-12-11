@@ -88,6 +88,10 @@ class ResourceTracker {
 
 class RealClient : public PyClient {
    public:
+    // Foreground classic TCP/Ascend memory transfers use SDK-owned buffers
+    // and master-issued I/O admission deadlines.
+    static constexpr unsigned kOwnedStoreTransferVersion = 1;
+
     RealClient();
     ~RealClient();
 
@@ -123,6 +127,12 @@ class RealClient : public PyClient {
 
     int put(const std::string &key, std::span<const char> value,
             const ReplicateConfig &config = ReplicateConfig{});
+
+    // Opt-in for classic RNIC clients whose Store slices are all CPU memory.
+    // Pre-registers the staging pool; false means the requested protection
+    // is unavailable. Call before issuing I/O. This owns local staging only;
+    // it does not confirm that posted remote I/O has stopped at timeout.
+    bool enable_classic_rdma_host_buffer_staging();
 
     int register_buffer(void *buffer, size_t size);
 

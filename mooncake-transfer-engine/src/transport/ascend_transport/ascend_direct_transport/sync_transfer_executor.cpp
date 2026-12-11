@@ -73,10 +73,17 @@ TransferExecutorBase::ExecuteResult SyncTransferExecutor::execute(
         op_descs.emplace_back(op_desc);
     }
 
+    // Connecting can block past cleanup's deadline. The shared fence covers
+    // the actual ADXL invocation, not just the earlier executor dispatch.
+    auto admission = acquireIoAdmission(slice_list);
+    if (!admission.admitted) {
+        return {.ret = -1, .status = adxl::FAILED, .retryable = false};
+    }
     const auto started = std::chrono::steady_clock::now();
     auto status =
         engine->TransferSync(target_adxl_engine_name.c_str(), operation,
                              op_descs, params_.transfer_timeout);
+    admission.locks.clear();
 
     if (status != adxl::SUCCESS) {
         // Disconnect and metadata-refresh retries can replace the thread-local
@@ -104,7 +111,10 @@ TransferExecutorBase::ExecuteResult SyncTransferExecutor::execute(
             disconnect(local_engine_idx, target_adxl_engine_name,
                        kDefaultDisconnectTime);
         }
-        return {.ret = -1, .status = status, .retryable = true};
+        // TIMEOUT does not establish that the old operation stopped touching
+        // either buffer. A retry could overlap it and mask it with SUCCESS.
+        return {
+            .ret = -1, .status = status, .retryable = status != adxl::TIMEOUT};
     }
 
     recordConnectedSegment(local_engine_idx, target_adxl_engine_name);

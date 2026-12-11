@@ -83,6 +83,16 @@ struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaList> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::GetReplicaListForTransfer> {
+    static constexpr const char* value = "GetReplicaListForTransfer";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaListForTransfer> {
+    static constexpr const char* value = "BatchGetReplicaListForTransfer";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::PutStart> {
     static constexpr const char* value = "PutStart";
 };
@@ -105,6 +115,11 @@ struct RpcNameTraits<&WrappedMasterService::BatchPutEnd> {
 template <>
 struct RpcNameTraits<&WrappedMasterService::PutRevoke> {
     static constexpr const char* value = "PutRevoke";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchRevokeWriteAttempts> {
+    static constexpr const char* value = "BatchRevokeWriteAttempts";
 };
 
 template <>
@@ -725,12 +740,17 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
 }
 
 tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
-    const std::string& object_key, const std::string& tenant_id) {
+    const std::string& object_key, const std::string& tenant_id,
+    bool reserve_transfer_tail) {
     ScopedVLogTimer timer(1, "MasterClient::GetReplicaList");
     timer.LogRequest("object_key=", object_key, ", tenant_id=", tenant_id);
 
-    auto result = invoke_rpc<&WrappedMasterService::GetReplicaList,
-                             GetReplicaListResponse>(object_key, tenant_id);
+    auto result =
+        reserve_transfer_tail
+            ? invoke_rpc<&WrappedMasterService::GetReplicaListForTransfer,
+                         GetReplicaListResponse>(object_key, tenant_id)
+            : invoke_rpc<&WrappedMasterService::GetReplicaList,
+                         GetReplicaListResponse>(object_key, tenant_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -742,14 +762,21 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys) {
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
-                                  const std::string& tenant_id) {
+                                  const std::string& tenant_id,
+                                  bool reserve_transfer_tail) {
     ScopedVLogTimer timer(1, "MasterClient::BatchGetReplicaList");
     timer.LogRequest("keys_count=", object_keys.size(),
                      ", tenant_id=", tenant_id);
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
-                                   GetReplicaListResponse>(
-        object_keys.size(), object_keys, tenant_id);
+    auto result =
+        reserve_transfer_tail
+            ? invoke_batch_rpc<
+                  &WrappedMasterService::BatchGetReplicaListForTransfer,
+                  GetReplicaListResponse>(object_keys.size(), object_keys,
+                                          tenant_id)
+            : invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
+                               GetReplicaListResponse>(object_keys.size(),
+                                                       object_keys, tenant_id);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
@@ -869,6 +896,22 @@ tl::expected<void, ErrorCode> MasterClient::PutRevoke(
         client_id_, key, replica_type, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterClient::BatchRevokeWriteAttempts(const std::vector<ObjectMeta>& writes,
+                                       ReplicaType replica_type) {
+    return invoke_batch_rpc<&WrappedMasterService::BatchRevokeWriteAttempts,
+                            void>(writes.size(), client_id_, writes,
+                                  replica_type, tenant_id_.value());
+}
+
+tl::expected<void, ErrorCode> MasterClient::RevokeWriteAttempt(
+    ObjectMeta write, ReplicaType replica_type) {
+    const std::vector<ObjectMeta> writes{std::move(write)};
+    auto result = BatchRevokeWriteAttempts(writes, replica_type);
+    if (result.size() != 1) return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    return result.front();
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(

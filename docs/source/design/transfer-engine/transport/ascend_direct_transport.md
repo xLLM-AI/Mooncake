@@ -57,6 +57,7 @@ The following environment variables can be configured to control Ascend Direct T
 | `ASCEND_THREAD_POOL_SIZE` | Number of worker threads in the transfer thread pool | 16 (1 for buffer pool mode) | `ASCEND_THREAD_POOL_SIZE=32` |
 | `ASCEND_USE_SHORT_CONNECTION` | Enable short connection mode (disconnect after each transfer) | 0 (disabled) | `ASCEND_USE_SHORT_CONNECTION=1` |
 | `ASCEND_BUFFER_POOL` | Buffer pool configuration for intermediate transfer mode (BUFFER_NUM:BUFFER_SIZE_MB) | "0:0" (disabled) | `ASCEND_BUFFER_POOL=4:8` |
+| `ASCEND_LOCAL_COMM_RES` | Local ADXL resource options (JSON). HIXL Client-Server mode is opt-in with version `1.3` and requires the effective buffer pool to be `0:0`. | Unset (ADXL default) | `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` |
 | `ASCEND_BASE_PORT` | Base port for ADXL engine port allocation | 20000 | `ASCEND_BASE_PORT=20000` |
 | `HCCL_INTRA_ROCE_ENABLE` | Enable RDMA protocol for intra-node communication | 0 (disabled) | `HCCL_INTRA_ROCE_ENABLE=1` |
 | `HCCL_RDMA_TIMEOUT` | RDMA packet retransmission timeout coefficient | - | `HCCL_RDMA_TIMEOUT=14` |

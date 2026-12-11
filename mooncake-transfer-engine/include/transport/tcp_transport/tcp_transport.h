@@ -255,6 +255,7 @@ class TcpTransport : public Transport {
         bool use_v2 = false;
         std::function<void()> continuation;
         std::chrono::steady_clock::time_point admission_deadline;
+        std::shared_ptr<TransferCancellation> cancellation;
 
         TcpWorkItem() = default;
         TcpWorkItem(Slice *slice_arg, bool use_v2_arg,
@@ -266,7 +267,8 @@ class TcpTransport : public Transport {
             : slice(other.slice),
               use_v2(other.use_v2),
               continuation(std::move(other.continuation)),
-              admission_deadline(other.admission_deadline) {
+              admission_deadline(other.admission_deadline),
+              cancellation(std::move(other.cancellation)) {
             other.slice = nullptr;
         }
         TcpWorkItem &operator=(TcpWorkItem &&) = delete;

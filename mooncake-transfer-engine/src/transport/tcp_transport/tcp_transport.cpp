@@ -773,6 +773,10 @@ void TcpTransport::startTransfer(Slice* slice,
                             static_cast<uint16_t>(desc->tcp_data_port)};
     const bool use_v2 = desc->tcp_proto_version >= 2 && !forceLegacyTcpProto();
     TcpWorkItem work(slice, use_v2, std::move(continuation));
+    if (const auto* task = slice->task.load(std::memory_order_acquire);
+        task && task->batch_id) {
+        work.cancellation = toBatchDesc(task->batch_id).cancellation;
+    }
 
     // Scatter task groups request reuse even when the general pool setting is
     // disabled. Fixed lanes provide the same serial socket reuse without
@@ -797,6 +801,15 @@ void TcpTransport::startTransfer(Slice* slice,
 void TcpTransport::startTransferWithSocket(
     TcpWorkItem work, std::shared_ptr<asio::ip::tcp::socket> socket) noexcept {
     const Slice* slice = work.slice;
+    auto cancellation = work.cancellation;
+    auto admission = cancellation ? cancellation->acquireAdmission()
+                                  : TransferCancellation::Admission{{}, true};
+    if (!admission.admitted) {
+        admission.lock.unlock();
+        completeTerminalAction(
+            TerminalAction(std::move(work), TransferStatusEnum::FAILED, false));
+        return;
+    }
     std::shared_ptr<std::optional<TcpWorkItem>> terminal_work;
     try {
         terminal_work =
@@ -816,6 +829,7 @@ void TcpTransport::startTransferWithSocket(
                           terminal_work->value().slice->length,
                           terminal_work->value().slice->opcode);
     } catch (const std::exception& e) {
+        if (admission.lock.owns_lock()) admission.lock.unlock();
         LOG(ERROR) << "TcpTransport::startTransfer encountered an exception. "
                       "Slice details - source_addr: "
                    << slice->source_addr << ", length: " << slice->length

@@ -1139,6 +1139,122 @@ ReplicateConfig DfsOnlyConfig() {
     return config;
 }
 
+TEST_F(MasterServiceTest, StoreReadFailureTailIsOptIn) {
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 1000;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    const auto tenant = TenantId::Default();
+    const std::string key = "store-read-admission";
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    ASSERT_TRUE(
+        service.PutStart(context.client_id, key, tenant, 1024, replicate));
+    ASSERT_TRUE(
+        service.PutEnd(context.client_id, key, tenant, ReplicaType::MEMORY));
+
+    const auto legacy = service.GetReplicaList(key, tenant);
+    ASSERT_TRUE(legacy);
+    EXPECT_FALSE(legacy->transfer_ttl_ms.has_value());
+    EXPECT_EQ(legacy->lease_ttl_ms, config.default_kv_lease_ttl);
+
+    const auto owned = service.BatchGetReplicaList({key}, tenant, true);
+    ASSERT_EQ(owned.size(), 1u);
+    ASSERT_TRUE(owned.front());
+    ASSERT_TRUE(owned.front()->transfer_ttl_ms.has_value());
+    const auto removed = service.Remove(key, tenant, /*force=*/true);
+    ASSERT_FALSE(removed.has_value());
+    EXPECT_EQ(removed.error(), ErrorCode::OBJECT_HAS_LEASE);
+    EXPECT_EQ(*owned.front()->transfer_ttl_ms, config.default_kv_lease_ttl);
+    EXPECT_EQ(
+        owned.front()->lease_ttl_ms,
+        config.default_kv_lease_ttl +
+            std::chrono::milliseconds(kStoreTransferFailureLease).count());
+}
+
+TEST_F(MasterServiceTest, ShortStoreWriteWindowKeepsNonzeroAdmission) {
+    for (int release_seconds : {2, 120, 121}) {
+        MasterServiceConfig settings;
+        settings.put_start_discard_timeout_sec = 1;
+        settings.put_start_release_timeout_sec = release_seconds;
+        MasterService service(settings);
+        const auto segment = PrepareSimpleSegment(service);
+        auto result =
+            service.PutStart(segment.client_id, "short-write-window",
+                             TenantId::Default(), 1024, ReplicateConfig{});
+        ASSERT_TRUE(result.has_value());
+        const auto& ttl =
+            result->front().get_memory_descriptor().write_admission_ttl_ms;
+        ASSERT_TRUE(ttl.has_value());
+        EXPECT_EQ(*ttl, 1000u);
+    }
+}
+
+TEST_F(MasterServiceTest, ProtectedWriteFinalizationIsAttemptScoped) {
+    MasterService service;
+    const auto segment = PrepareSimpleSegment(service);
+    const auto tenant = TenantId::Default();
+    const auto writer = segment.client_id;
+    const std::string key = "retry-protected-write";
+    ReplicateConfig config;
+    config.fence_write_attempt = true;
+
+    auto first = service.PutStart(writer, key, tenant, 1024, config);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(first->front().write_attempt);
+    const auto old_attempt = *first->front().write_attempt;
+    ASSERT_TRUE(service.PutRevoke(writer, key, tenant, ReplicaType::MEMORY,
+                                  old_attempt));
+    auto second = service.UpsertStart(writer, key, tenant, 1024, config);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(second->front().write_attempt);
+    const auto new_attempt = *second->front().write_attempt;
+    ASSERT_NE(old_attempt, new_attempt);
+
+    ObjectMeta old_end{key, std::nullopt};
+    old_end.write_attempt = old_attempt;
+    auto ends =
+        service.BatchPutEnd(writer, {old_end}, tenant, ReplicaType::MEMORY);
+    ASSERT_EQ(ends.size(), 1u);
+    ASSERT_FALSE(ends.front());
+    EXPECT_EQ(ends.front().error(), ErrorCode::INVALID_WRITE);
+    auto late_revoke = service.PutRevoke(writer, key, tenant,
+                                         ReplicaType::MEMORY, old_attempt);
+    ASSERT_FALSE(late_revoke);
+    EXPECT_EQ(late_revoke.error(), ErrorCode::INVALID_WRITE);
+    ASSERT_FALSE(service.PutEnd(writer, key, tenant, ReplicaType::MEMORY));
+    ASSERT_FALSE(service.GetReplicaList(key, tenant));
+
+    ObjectMeta new_end{key, std::nullopt};
+    new_end.write_attempt = new_attempt;
+    ASSERT_TRUE(
+        service.UpsertEnd(writer, new_end, tenant, ReplicaType::MEMORY));
+    EXPECT_TRUE(service.GetReplicaList(key, tenant));
+}
+
+TEST_F(MasterServiceTest, FailedStoreWriteDoesNotImmediatelyReuseReplica) {
+    MasterService service;
+    const auto segment = PrepareSimpleSegment(service);
+    ReplicateConfig config;
+    constexpr auto kSize = 1024;
+    auto first = service.PutStart(segment.client_id, "store-old",
+                                  TenantId::Default(), kSize, config);
+    ASSERT_TRUE(first.has_value());
+    const auto& memory = first->front().get_memory_descriptor();
+    ASSERT_TRUE(memory.write_admission_ttl_ms.has_value());
+    EXPECT_GT(*memory.write_admission_ttl_ms, 0u);
+    ASSERT_TRUE(service.PutRevoke(segment.client_id, "store-old",
+                                  TenantId::Default(), ReplicaType::MEMORY));
+    EXPECT_FALSE(service.GetReplicaList("store-old", TenantId::Default()));
+    auto second = service.PutStart(segment.client_id, "store-new",
+                                   TenantId::Default(), kSize, config);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_NE(memory.buffer_descriptor.buffer_address_,
+              second->front()
+                  .get_memory_descriptor()
+                  .buffer_descriptor.buffer_address_);
+}
+
 TEST_F(MasterServiceTest, DfsOnlyLifecyclePathsReleaseTheExtent) {
     const auto dfs_root = (std::filesystem::temp_directory_path() /
                            ("master_dfs_only_" + std::to_string(::getpid())))
@@ -4679,6 +4795,32 @@ TEST_F(MasterServiceTest, StopHttpMetadataCleanupIsNoOpWhenNeverStarted) {
     // Cleanup stays disabled: neither a co-located server nor a remote URL.
     MasterServiceTestPeer(service).CleanupHttpMetadataForTesting("segment_a");
     service.StopHttpMetadataCleanup();
+}
+
+TEST(MasterServiceCleanupPlanTest,
+     TargetedCleanupOmitsOtherDeadMemoryDescriptors) {
+    MasterService service;
+    auto dead_allocator = std::make_shared<OffsetBufferAllocator>(
+        "dead", 0x1000, 4096, "dead-endpoint");
+    auto live_allocator = std::make_shared<OffsetBufferAllocator>(
+        "live", 0x2000, 4096, "live-endpoint");
+    std::vector<Replica> replicas;
+    replicas.reserve(3);
+    replicas.emplace_back(dead_allocator->allocate(8), ReplicaStatus::COMPLETE);
+    replicas.emplace_back(dead_allocator->allocate(8), ReplicaStatus::COMPLETE);
+    replicas.emplace_back(live_allocator->allocate(8), ReplicaStatus::COMPLETE);
+    const ReplicaID targeted_id = replicas[0].id();
+    const ReplicaID live_id = replicas[2].id();
+    dead_allocator.reset();
+    ObjectMetadata metadata(generate_uuid(), std::chrono::system_clock::now(),
+                            8, std::move(replicas));
+    auto remaining =
+        MasterServiceTestPeer(service).RemainingAfterTargetedStaleCleanup(
+            metadata, [targeted_id](const Replica& replica) {
+                return replica.id() == targeted_id;
+            });
+    ASSERT_EQ(remaining.size(), 1u);
+    EXPECT_EQ(remaining.front().id, live_id);
 }
 
 }  // namespace mooncake::test

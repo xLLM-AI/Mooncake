@@ -101,6 +101,14 @@ class WrappedMasterService {
     BatchGetReplicaList(const std::vector<std::string>& keys,
                         const std::string& tenant_id = "default");
 
+    // New RPCs opt in to the fallback tail. Legacy callers keep their lease
+    // and eviction behavior; an old master cannot issue an owned-read grant.
+    tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListForTransfer(
+        const std::string& key, const std::string& tenant_id);
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListForTransfer(const std::vector<std::string>& keys,
+                                   const std::string& tenant_id);
+
     // Read-only admin variants: no lease grants, no promotion, no metric
     // updates.
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
@@ -135,6 +143,10 @@ class WrappedMasterService {
         const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
         ReplicaType replica_type = ReplicaType::ALL,
         const std::string& tenant_id = "default");
+
+    std::vector<tl::expected<void, ErrorCode>> BatchRevokeWriteAttempts(
+        const UUID& client_id, const std::vector<ObjectMeta>& writes,
+        ReplicaType replica_type, const std::string& tenant_id);
 
     std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const UUID& client_id, const std::vector<std::string>& keys,
@@ -453,7 +465,9 @@ class WrappedMasterService {
     void SetServing(bool on);
     bool IsServing() const {
         return serving_state_.load(std::memory_order_acquire) !=
-               StoreServingState::REBUILDING;
+                   StoreServingState::REBUILDING &&
+               master_service_.GetRestoreLifecycleState() !=
+                   MasterService::RestoreLifecycleState::kFailed;
     }
     StoreServingState GetServingState() const {
         return serving_state_.load(std::memory_order_acquire);
@@ -468,6 +482,14 @@ class WrappedMasterService {
     void ForceServingAfterTimeout();
 
    private:
+    tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListImpl(
+        const std::string& key, const std::string& tenant_id,
+        bool reserve_transfer_tail);
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListImpl(const std::vector<std::string>& keys,
+                            const std::string& tenant_id,
+                            bool reserve_transfer_tail);
+
     bool IsCurrentView(ViewVersionId view_version) const {
         return view_version == view_version_;
     }

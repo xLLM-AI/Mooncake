@@ -56,6 +56,10 @@ class MultiTransport {
     };
 
     BatchID allocateBatchID(size_t batch_size);
+    // Classic Ascend batches share this admission gate with their operation.
+    // Cancel does not free a handle or acknowledge hardware retirement.
+    BatchID allocateBatchID(size_t batch_size,
+                            std::shared_ptr<TransferCancellation> cancellation);
 
     // An OK or BatchCleanupDeferred return invalidates batch_id. A deferred
     // cleanup means in-flight transport work may still own transfer buffers.
@@ -168,6 +172,9 @@ class MultiTransport {
                           const std::function<void()> &before_delete,
                           DeferredCleanupEntry *cleanup_entry = nullptr);
 
+    bool forceFreeBatchID(BatchID batch_id,
+                          const std::function<void()> &before_delete);
+    void deleteBatchID(BatchID batch_id);
     void deferredCleanupLoop();
 
 #ifdef ENABLE_MULTI_PROTOCOL
@@ -177,12 +184,20 @@ class MultiTransport {
 #endif
 
    private:
+    // Failed admissions can outlive descriptor reaping. Failed, unconfirmed
+    // staging is never reused within this engine; the staging pool caps bytes.
+    std::vector<std::shared_ptr<void>> unconfirmed_store_buffers_;
     std::shared_ptr<TransferMetadata> metadata_;
     std::string local_server_name_;
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;
 
+    // Unreleased batches are intentionally not deleted at engine teardown:
+    // transport shutdown, rather than elapsed time, owns that old contract.
+    std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_owners_;
+    std::chrono::seconds deferred_cleanup_timeout_{120};
+    uint64_t forced_cleanup_batches_ = 0;
     std::mutex deferred_cleanup_mutex_;
     std::condition_variable deferred_cleanup_cv_;
     std::unordered_map<BatchID, DeferredCleanupEntry> deferred_cleanup_batches_;

@@ -109,6 +109,9 @@ class TransferEngineImpl {
 #ifdef WITH_METRICS
         StopMetricsReportingThread();
 #endif
+        // Join the transport workers before releasing the registered Store
+        // staging allocations, while defer callbacks can still access this.
+        multi_transports_.reset();
         freeEngine();
     }
 
@@ -217,6 +220,17 @@ class TransferEngineImpl {
 
     BatchID allocateBatchID(size_t batch_size) {
         return multi_transports_->allocateBatchID(batch_size);
+    }
+
+    BatchID allocateBatchID(
+        size_t batch_size, std::shared_ptr<TransferCancellation> cancellation) {
+        return multi_transports_->allocateBatchID(batch_size,
+                                                  std::move(cancellation));
+    }
+
+    void retainStoreBufferBacking(std::shared_ptr<void> backing) {
+        std::unique_lock lock(mutex_);
+        store_buffer_backings_.push_back(std::move(backing));
     }
 
     Status freeBatchID(BatchID batch_id) {
@@ -461,6 +475,7 @@ class TransferEngineImpl {
     std::string local_server_name_;
     std::shared_ptr<MultiTransport> multi_transports_;
     std::shared_mutex mutex_;
+    std::vector<std::shared_ptr<void>> store_buffer_backings_;
     MemoryRegionMap local_memory_regions_;
     MemoryRegionMap registering_memory_regions_;
     std::shared_ptr<Topology> local_topology_;
