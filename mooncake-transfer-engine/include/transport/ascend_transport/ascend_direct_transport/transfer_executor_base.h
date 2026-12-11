@@ -153,6 +153,8 @@ class TransferExecutorBase {
     std::shared_ptr<TransferMetadata> metadata_;
 
    private:
+    friend class TransferExecutorBaseTestPeer;
+
     using EngineMemHandle = std::pair<size_t, adxl::MemHandle>;
 
     void rollbackRegisteredMem(

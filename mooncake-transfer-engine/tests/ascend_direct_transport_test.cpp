@@ -35,6 +35,7 @@
 #include "config.h"
 #include <cstring>
 #include <deque>
+#include <initializer_list>
 #include <future>
 #include <functional>
 #include <map>
@@ -410,6 +411,7 @@ static adxl::Status g_get_transfer_status_result = adxl::SUCCESS;
 static adxl::Status g_register_mem_result = adxl::SUCCESS;
 static adxl::TransferStatus g_transfer_status_enum =
     adxl::TransferStatus::COMPLETED;
+static std::deque<adxl::Status> g_deregister_results;
 static std::deque<adxl::Status> g_transfer_results;
 static std::deque<adxl::Status> g_transfer_async_results;
 static std::deque<adxl::Status> g_initialize_results;
@@ -439,6 +441,11 @@ void set_connect_hook(std::function<void()> hook) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_connect_hook = std::move(hook);
 }
+void set_deregister_sequence(std::initializer_list<adxl::Status> statuses) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_deregister_results.assign(statuses.begin(), statuses.end());
+}
+
 void reset() {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_connect_result = adxl::SUCCESS;
@@ -448,6 +455,7 @@ void reset() {
     g_get_transfer_status_result = adxl::SUCCESS;
     g_register_mem_result = adxl::SUCCESS;
     g_transfer_status_enum = adxl::TransferStatus::COMPLETED;
+    g_deregister_results.clear();
     g_transfer_results.clear();
     g_transfer_async_results.clear();
     g_initialize_results.clear();
@@ -776,7 +784,10 @@ Status AdxlEngine::DeregisterMem(MemHandle mem_handle) {
     g_deregister_mem_count++;
     g_deregistered_mem_handles.push_back(
         reinterpret_cast<uintptr_t>(mem_handle));
-    return SUCCESS;
+    if (g_deregister_results.empty()) return SUCCESS;
+    const auto result = g_deregister_results.front();
+    g_deregister_results.pop_front();
+    return result;
 }
 
 Status AdxlEngine::GetCapability(FeatureType feature_type, int32_t& value) {
@@ -787,6 +798,27 @@ Status AdxlEngine::GetCapability(FeatureType feature_type, int32_t& value) {
 }
 
 }  // namespace adxl
+
+namespace mooncake {
+class TransferExecutorBaseTestPeer {
+   public:
+    static void seedRegistration(
+        TransferExecutorBase& executor, void* address,
+        const std::vector<std::pair<size_t, adxl::MemHandle>>& handles,
+        size_t context_count) {
+        executor.local_engine_contexts_.assign(context_count, g_context);
+        for (size_t i = 0; i < handles.size(); ++i) {
+            executor.adxl_engines_.push_back(
+                std::make_shared<adxl::AdxlEngine>());
+        }
+        executor.addr_to_mem_handles_[address] = handles;
+    }
+
+    static void restoreContext(TransferExecutorBase& executor) {
+        executor.local_engine_contexts_.push_back(g_context);
+    }
+};
+}  // namespace mooncake
 
 class AscendDirectTransportTest : public ::testing::Test {
    protected:
@@ -1535,6 +1567,41 @@ TEST_F(AscendDirectTransportTest, Memory_RegisterStampsBufferDeviceId) {
     ASSERT_NE(segment_desc, nullptr);
     ASSERT_FALSE(segment_desc->buffers.empty());
     EXPECT_EQ(segment_desc->buffers.back().device_id, kStampDeviceId);
+}
+
+TEST_F(AscendDirectTransportTest, Memory_DeregisterRetriesOnlyFailedHandles) {
+    SyncTransferExecutor executor(TransferExecutorBase::InitParams{});
+    const auto first = reinterpret_cast<adxl::MemHandle>(uintptr_t{0x101});
+    const auto second = reinterpret_cast<adxl::MemHandle>(uintptr_t{0x102});
+    // The current registration path records one handle per address. Seed a
+    // valid multi-handle record to exercise defensive cleanup without adding
+    // the upstream multi-engine registration feature.
+    TransferExecutorBaseTestPeer::seedRegistration(
+        executor, test_buffer_src_, {{0, first}, {1, second}}, 2);
+    adxl_mock::set_deregister_sequence(
+        {adxl::SUCCESS, adxl::FAILED, adxl::SUCCESS});
+
+    EXPECT_NE(executor.deregisterMem(test_buffer_src_), 0);
+    EXPECT_EQ(executor.deregisterMem(test_buffer_src_), 0);
+    EXPECT_EQ(adxl_mock::get_deregistered_mem_handles(),
+              (std::vector<uintptr_t>{0x101, 0x102, 0x102}));
+    EXPECT_EQ(executor.deregisterMem(test_buffer_src_), 0);
+    EXPECT_EQ(adxl_mock::get_deregister_mem_count(), 3);
+}
+
+TEST_F(AscendDirectTransportTest,
+       Memory_DeregisterRetainsInvalidContextHandle) {
+    SyncTransferExecutor executor(TransferExecutorBase::InitParams{});
+    const auto handle = reinterpret_cast<adxl::MemHandle>(uintptr_t{0x103});
+    TransferExecutorBaseTestPeer::seedRegistration(executor, test_buffer_src_,
+                                                   {{0, handle}}, 0);
+
+    EXPECT_NE(executor.deregisterMem(test_buffer_src_), 0);
+    EXPECT_EQ(adxl_mock::get_deregister_mem_count(), 0);
+    TransferExecutorBaseTestPeer::restoreContext(executor);
+    EXPECT_EQ(executor.deregisterMem(test_buffer_src_), 0);
+    EXPECT_EQ(adxl_mock::get_deregistered_mem_handles(),
+              (std::vector<uintptr_t>{0x103}));
 }
 
 TEST_F(AscendDirectTransportTest, Memory_RegisterFailureRollsBackMetadata) {

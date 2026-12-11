@@ -701,8 +701,11 @@ int TransferExecutorBase::deregisterMem(void* addr) {
     }
 
     bool deregister_failed = false;
-    for (const auto& [engine_idx, mem_handle] : it->second) {
+    for (auto handle = it->second.begin(); handle != it->second.end();) {
+        const auto [engine_idx, mem_handle] = *handle;
         if (engine_idx >= local_engine_contexts_.size()) {
+            deregister_failed = true;
+            ++handle;
             continue;
         }
         CHECK_ACL(aclrtSetCurrentContext(local_engine_contexts_[engine_idx]));
@@ -712,6 +715,10 @@ int TransferExecutorBase::deregisterMem(void* addr) {
                        << ", status: " << status
                        << ", errmsg: " << aclGetRecentErrMsg();
             deregister_failed = true;
+            ++handle;
+        } else {
+            // A later retry must not deregister a successful handle twice.
+            handle = it->second.erase(handle);
         }
     }
     if (deregister_failed) {
