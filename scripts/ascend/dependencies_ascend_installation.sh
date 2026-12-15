@@ -105,7 +105,7 @@ elif command -v yum &> /dev/null; then
             xxhash-devel
     # Install yaml-cpp
     cd "$TARGET_DIR"
-    clone_repo_if_not_exists "yaml-cpp" https://github.com/jbeder/yaml-cpp.git
+    clone_repo_if_not_exists "yaml-cpp" https://gitcode.com/gh_mirrors/ya/yaml-cpp.git
     cd yaml-cpp || exit
     rm -rf build
     mkdir -p build && cd build
@@ -115,7 +115,7 @@ elif command -v yum &> /dev/null; then
     cd ../..
 
     # Install msgpack-c
-    clone_repo_if_not_exists "msgpack-c" "https://github.com/msgpack/msgpack-c.git"
+    clone_repo_if_not_exists "msgpack-c" "https://gitcode.com/gh_mirrors/ms/msgpack-c.git"
     cd msgpack-c || exit
     git checkout cpp-7.0.0
     rm -rf build

@@ -55,7 +55,8 @@ if ! command -v etcd &> /dev/null; then
   OS=$(uname -s | tr '[:upper:]' '[:lower:]')
   ARCH=$(uname -m)
   [ "$ARCH" = "x86_64" ] && ARCH="amd64"
-  DOWNLOAD_URL="https://github.com/etcd-io/etcd/releases/download/${ETCD_VER}/etcd-${ETCD_VER}-${OS}-${ARCH}.tar.gz"
+  [ "$ARCH" = "aarch64" ] && ARCH="arm64"
+  DOWNLOAD_URL="https://gitcode.com/gh_mirrors/et/etcd/releases/download/${ETCD_VER}/etcd-${ETCD_VER}-${OS}-${ARCH}.tar.gz"
   echo "  Downloading from: $DOWNLOAD_URL"
   cd /tmp
   wget -q "$DOWNLOAD_URL" && tar xzf "etcd-${ETCD_VER}-${OS}-${ARCH}.tar.gz" && \

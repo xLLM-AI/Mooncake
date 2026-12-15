@@ -171,10 +171,8 @@ jobs:
           LIBFABRIC_HEADERS_VERSION: "1.18.3"
         run: |
           dest="$RUNNER_TEMP/libfabric-headers"
-          mkdir -p "$dest"
-          curl --retry 3 --retry-delay 2 -fsSL \
-            "https://github.com/ofiwg/libfabric/archive/refs/tags/v${LIBFABRIC_HEADERS_VERSION}.tar.gz" |
-            tar xz -C "$dest" --strip-components=1 "libfabric-${LIBFABRIC_HEADERS_VERSION}/include/rdma"
+          git clone --depth 1 --branch "v${LIBFABRIC_HEADERS_VERSION}" \
+            https://gitcode.com/gh_mirrors/li/libfabric.git "$dest"
           test -f "$dest/include/rdma/fabric.h"
 
       - name: Configure project

@@ -92,7 +92,7 @@ elif command -v yum &> /dev/null; then
             mpich-devel
     # Install yaml-cpp
     cd "$TARGET_DIR"
-    clone_repo_if_not_exists "yaml-cpp" https://github.com/jbeder/yaml-cpp.git
+    clone_repo_if_not_exists "yaml-cpp" https://gitcode.com/gh_mirrors/ya/yaml-cpp.git
     cd yaml-cpp || exit
     rm -rf build
     mkdir -p build && cd build

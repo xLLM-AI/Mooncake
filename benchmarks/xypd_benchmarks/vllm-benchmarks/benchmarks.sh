@@ -199,7 +199,7 @@ prepare_env(){
   pip install vllm
   pip install quart httpx matplotlib aiohttp pandas datasets
   if ! [ -d $VLLM_SRC_PATH ]; then
-    git clone https://github.com/vllm-project/vllm.git $VLLM_SRC_PATH
+    git clone https://gitcode.com/gh_mirrors/vl/vllm.git "$VLLM_SRC_PATH"
   fi
 }
 

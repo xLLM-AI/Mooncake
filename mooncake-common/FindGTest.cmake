@@ -19,8 +19,12 @@ set(INSTALL_GTEST
 set(GOOGLETEST_VERSION 1.17.0)
 FetchContent_Declare(
   googletest
-  URL https://github.com/google/googletest/archive/refs/tags/v${GOOGLETEST_VERSION}.tar.gz
-  URL_HASH
-    SHA256=65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c)
+  GIT_REPOSITORY https://gitcode.com/gh_mirrors/go/googletest.git
+  GIT_TAG v${GOOGLETEST_VERSION}
+  GIT_SHALLOW TRUE
+  UPDATE_DISCONNECTED TRUE
+  PATCH_COMMAND
+    sh -c
+    "git rev-parse HEAD | grep -Fxq 52eb8108c5bdec04579160ae17225d66034bd723")
 
 FetchContent_MakeAvailable(googletest)

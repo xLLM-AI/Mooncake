@@ -22,7 +22,10 @@ NC="\033[0m" # No Color
 
 # Configuration
 REPO_ROOT=`pwd`
-GITHUB_PROXY=${GITHUB_PROXY:-"https://github.com"}
+if [ -n "${GITHUB_PROXY:-}" ]; then
+    MSGPACK_CXX_REPO_URL=${MSGPACK_CXX_REPO_URL:-${GITHUB_PROXY%/}/msgpack/msgpack-c.git}
+    SPDK_REPO_URL=${SPDK_REPO_URL:-${GITHUB_PROXY%/}/spdk/spdk.git}
+fi
 GOVER=1.26.10
 OS_RELEASE_FILE=${OS_RELEASE_FILE:-/etc/os-release}
 
@@ -71,7 +74,7 @@ install_msgpack_cxx_headers() {
     fi
 
     local version="cpp-6.1.0"
-    local repo_url="${MSGPACK_CXX_REPO_URL:-${GITHUB_PROXY%/}/msgpack/msgpack-c.git}"
+    local repo_url="${MSGPACK_CXX_REPO_URL:-https://gitcode.com/gh_mirrors/ms/msgpack-c.git}"
     local work_dir
 
     echo "Creating temporary directory for msgpack-cxx..."
@@ -198,7 +201,12 @@ if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
     check_success "Failed to install system packages"
 
 elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS" = "almalinux" ] || [ "$OS" = "euleros" ] || [ "$OS" = "openeuler" ]; then
-    SYSTEM_PACKAGES="@development \
+    local toolchain="@development"
+    if [ "$OS" = "openeuler" ]; then
+        # The development group also pulls in gcc-gfortran tied to an exact GCC build.
+        toolchain="gcc gcc-c++ make"
+    fi
+    SYSTEM_PACKAGES="$toolchain \
                      cmake \
                      ninja-build \
                      git \
@@ -386,7 +394,6 @@ if [ -f "${REPO_ROOT}/.gitmodules" ]; then
     echo "Initializing git submodules..."
     git submodule sync --recursive
     check_success "Failed to sync git submodules"
-    # Keep canonical URLs in .gitmodules; deployments can select a mirror.
     if [ -n "${PYBIND11_REPO_URL:-}" ]; then
         git config submodule.extern/pybind11.url "$PYBIND11_REPO_URL"
         check_success "Failed to configure pybind11 mirror"
@@ -520,17 +527,12 @@ if [ "$INSTALL_SPDK" = true ]; then
     fi
 
     # Clone SPDK
-    echo "Cloning SPDK from ${GITHUB_PROXY}/spdk/spdk.git..."
-    git clone ${GITHUB_PROXY}/spdk/spdk.git
+    echo "Cloning SPDK v23.01.1..."
+    git clone --depth 1 --branch v23.01.1 "${SPDK_REPO_URL:-https://gitcode.com/gh_mirrors/sp/spdk.git}" spdk
     check_success "Failed to clone SPDK"
 
     cd spdk
     check_success "Failed to change to SPDK directory"
-
-    # Checkout specific version
-    echo "Checking out SPDK version v23.01.1..."
-    git checkout v23.01.1
-    check_success "Failed to checkout SPDK version v23.01.1"
 
     # Initialize submodules
     echo "Initializing SPDK submodules..."
