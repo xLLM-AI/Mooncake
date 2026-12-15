@@ -466,8 +466,23 @@ install_go() {
     fi
 
     echo "Installing Go $GOVER..."
-    tar -C /usr/local -xzf "${GO_TARBALL}"
-    check_success "Failed to install Go $GOVER"
+    # Extract into an empty tree so files removed by newer Go releases cannot survive.
+    local stage
+    stage=$(mktemp -d /usr/local/.go-install.XXXXXX) || print_error "Cannot stage Go installation"
+    if ! tar -C "$stage" -xzf "$GO_TARBALL" || [ ! -x "$stage/go/bin/go" ]; then
+        rm -rf "$stage"
+        print_error "Failed to extract Go $GOVER"
+    fi
+    if [ -e /usr/local/go ] || [ -L /usr/local/go ]; then
+        mv -T /usr/local/go "$stage/previous" || print_error "Cannot move existing Go installation"
+    fi
+    if ! mv -T "$stage/go" /usr/local/go; then
+        if [ -e "$stage/previous" ] || [ -L "$stage/previous" ]; then
+            mv -T "$stage/previous" /usr/local/go || print_error "Restore Go from $stage/previous"
+        fi
+        print_error "Failed to install Go $GOVER"
+    fi
+    rm -rf "$stage"
 
     rm -f "${GO_TARBALL}"
     check_success "Failed to clean up Go installation file"
@@ -477,7 +492,7 @@ install_go() {
 
 if command -v go &> /dev/null; then
     GO_VERSION=$(go version | awk '{print $3}')
-    if [[ "$GO_VERSION" == "go$GOVER" ]]; then
+    if [[ "$GO_VERSION" == "go$GOVER" ]] && go build internal/abi; then
         echo -e "${YELLOW}Go $GOVER is already installed. Skipping...${NC}"
     else
         echo -e "${YELLOW}Found Go $GO_VERSION. Will install Go $GOVER...${NC}"
