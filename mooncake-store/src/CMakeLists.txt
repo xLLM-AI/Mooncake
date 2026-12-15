@@ -858,6 +858,10 @@ if(CMAKE_BUILD_TYPE_UPPER STREQUAL "RELEASE")
   target_compile_options(mooncake_client PRIVATE -Os)
   target_link_options(mooncake_client PRIVATE -Os -s)
 endif()
+if(NOT SKBUILD)
+  set_property(TARGET mooncake_master mooncake_client
+               APPEND PROPERTY INSTALL_RPATH "$ORIGIN/../lib")
+endif()
 install(TARGETS mooncake_client DESTINATION bin)
 
 # ---------------------------------------------------------------------------

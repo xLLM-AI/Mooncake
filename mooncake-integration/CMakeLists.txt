@@ -367,6 +367,13 @@ if(WITH_EP)
     COMPONENT python)
 endif()
 
+if(USE_ETCD AND NOT USE_ETCD_LEGACY)
+  install(
+    FILES "${CMAKE_BINARY_DIR}/mooncake-common/etcd/libetcd_wrapper.so"
+    DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
+    COMPONENT python)
+endif()
+
 if(SKBUILD)
   if(WITH_STORE)
     set_target_properties(mooncake_master mooncake_client
@@ -380,13 +387,6 @@ if(SKBUILD)
                                                            "$ORIGIN")
     install(TARGETS transfer_engine_bench
             RUNTIME DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR} COMPONENT python)
-  endif()
-
-  if(USE_ETCD AND NOT USE_ETCD_LEGACY)
-    install(
-      FILES "${CMAKE_BINARY_DIR}/mooncake-common/etcd/libetcd_wrapper.so"
-      DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
-      COMPONENT python)
   endif()
 
   if(STORE_USE_K8S_LEASE)
