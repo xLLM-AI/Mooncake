@@ -33,6 +33,13 @@ class TestBatchProbePolicy(unittest.TestCase):
             self.assertEqual(self.store.put(key, b"checkpoint"), 0)
             self.addCleanup(self.store.remove, key, True)
 
+    def test_sliding_checkpoint_mask(self):
+        a, b, c, missing = self.keys
+        self.assertEqual(
+            self.store.batch_probe_key([a, b, c, missing], "LastHitOnly", 2, 1),
+            [0, 1, 1, 0],
+        )
+
     def test_existence_and_last_complete_candidate(self):
         a, b, c, missing = self.keys
         self.assertEqual(self.store.batch_probe_key(self.keys), [1, 1, 1, 0])

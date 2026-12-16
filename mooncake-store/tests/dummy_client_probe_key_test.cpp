@@ -173,6 +173,10 @@ TEST_F(DummyClientProbeKeyTest, LastHitOnlyPolicySurvivesBothRpcBoundaries) {
     EXPECT_EQ(dummy_client_->batchProbeKey({"a", "b", "c"}),
               (std::vector<int>{1, 1, 1}));
     EXPECT_TRUE(dummy_client_->batchProbeKey({}, policy).empty());
+    EXPECT_EQ(dummy_client_->batchProbeKey(
+                  {"a", "b", "", "", "c", "missing"},
+                  {ProbeLeaseMode::LastHitOnly, 2, 1, 2}),
+              (std::vector<int>{1, 1, 1, 1, 0, 0}));
     const auto invalid = dummy_client_->batchProbeKey(
         {"a", "b"}, {ProbeLeaseMode::LastHitOnly, 0});
     ASSERT_EQ(invalid.size(), 2u);

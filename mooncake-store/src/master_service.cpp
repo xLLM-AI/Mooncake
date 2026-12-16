@@ -1,4 +1,5 @@
 #include "master_service.h"
+#include "probe_window.h"
 #include "config/replica_selection_config.h"
 
 #include <algorithm>
@@ -3515,6 +3516,12 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
     if (policy.lease_mode != ProbeLeaseMode::None &&
         policy.lease_mode != ProbeLeaseMode::LastHitOnly) {
         invalid_reason = "unknown lease mode";
+    } else if (policy.candidate_stride != 0) {
+        if (policy.lease_mode != ProbeLeaseMode::LastHitOnly ||
+            policy.candidate_size == 0 || policy.keys_per_block == 0 ||
+            keys.size() % policy.keys_per_block != 0) {
+            invalid_reason = "invalid sliding window layout";
+        }
     } else if (policy.lease_mode == ProbeLeaseMode::LastHitOnly) {
         if (policy.candidate_size == 0) {
             invalid_reason = "candidate_size is zero";
@@ -3529,6 +3536,34 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
                      << ", key_count=" << keys.size();
         return std::vector<tl::expected<bool, ErrorCode>>(
             keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    if (policy.candidate_stride != 0) {
+        const size_t components = policy.keys_per_block;
+        const size_t blocks = keys.size() / components;
+        const TenantId& tenant = ResolveRequestTenantId(tenant_id);
+        std::vector<tl::expected<bool, ErrorCode>> selected(keys.size(), false);
+        std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
+        auto check_block = [&](size_t block, bool grant_lease) {
+            const size_t start = block * components;
+            for (size_t i = start; i < start + components; ++i) {
+                // Empty slots denote components already available on Host.
+                if (keys[i].empty()) continue;
+                MetadataAccessorRO accessor(this, tenant, keys[i]);
+                if (!accessor.Exists() ||
+                    !ReadExistence(accessor.Get(), grant_lease)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const size_t end = detail::LastReadableWindowEnd(
+            blocks, policy.candidate_size, policy.candidate_stride, check_block);
+        if (end != 0) {
+            std::fill(selected.begin() + (end - policy.candidate_size) * components,
+                      selected.begin() + end * components, true);
+        }
+        return selected;
     }
 
     auto results = BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/false);

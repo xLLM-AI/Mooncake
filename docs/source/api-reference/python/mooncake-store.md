@@ -1707,18 +1707,44 @@ candidate. The default `"none"` policy remains a lease-free existence check.
 
 ```python
 def batch_probe_key(
-    self, keys: List[str], policy: str = "none", candidate_size: int = 1
+    self, keys: List[str], policy: str = "none", candidate_size: int = 1,
+    candidate_stride: int = 0, keys_per_block: int = 1
 ) -> List[int]
 ```
 
 **Parameters:**
 - `keys` (List[str]): List of object identifiers to check
 - `policy` (str): `"none"` or `"LastHitOnly"`.
-- `candidate_size` (int): Number of consecutive keys forming each candidate.
+- `candidate_stride` (int): Zero for disjoint groups. Positive values enable
+  sliding windows with LastHitOnly, measured in logical blocks from the right.
+- `keys_per_block` (int): Physical slots per block in sliding mode. Each
+  Host-resident component occupies an empty string slot and needs no lease.
+- `candidate_size` (int): Window width in blocks in sliding mode. Otherwise,
+  the number of consecutive keys forming each candidate.
   Ignored for `"none"`. For a nonempty `"LastHitOnly"` request, it must be
   positive and divide the number of keys exactly. Empty input returns `[]`.
 
-**Returns:**
+**Sliding windows**
+
+Send blocks once in ascending order, ending at the deepest legal boundary.
+The slot count must be divisible by `keys_per_block`. The result marks only
+the deepest complete window (including Host slots). Zero means unselected,
+negative means error. No full window yields all zeros. For short prefixes
+the caller can left-pad unavailable history with Host slots.
+
+```python
+# With b10 missing and the other blocks present, select b6 through b9.
+keys = [f"b{i}" for i in range(1, 13)]
+mask = store.batch_probe_key(keys, "LastHitOnly", 4, 1)
+assert mask == [0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0]
+```
+
+The Master skips windows containing a known miss and rechecks selected
+Store keys when granting leases. Concurrent eviction may leave partial
+leases until expiry. Upgrade Master, clients and proxies together because
+the serialized policy layout changes.
+
+**Returns with zero stride:**
 - Both policies return per-key existence results in the same length and order
   as `keys`: 1=readable when checked, 0=missing or unreadable. Negative values
   indicate errors, not cache misses.

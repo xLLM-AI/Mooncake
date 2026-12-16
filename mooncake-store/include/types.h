@@ -25,11 +25,14 @@ namespace mooncake {
 
 enum class ProbeLeaseMode : uint8_t { None = 0, LastHitOnly = 1 };
 
-// Candidates are consecutive groups of candidate_size keys in caller order.
-// None preserves the lease-free existence probe and ignores candidate_size.
+// Zero stride: disjoint groups of candidate_size keys, per-key existence.
+// Positive stride: LastHitOnly selects a sliding window, returning a mask of
+// its slots. Size and stride are in blocks, anchored at the end of the list.
 struct GrantLeasePolicy {
     ProbeLeaseMode lease_mode{ProbeLeaseMode::None};
     uint64_t candidate_size{1};
+    uint64_t candidate_stride{0};
+    uint64_t keys_per_block{1};
 };
 
 // Constants

@@ -1,4 +1,5 @@
 #include "master_service_test_fixture.h"
+#include "../src/probe_window.h"
 #include "rpc_service.h"
 
 #include <barrier>
@@ -31,6 +32,66 @@ class BatchProbePolicyTest : public MasterServiceTest {
         }
     }
 };
+
+TEST(ProbeWindowTest, SkipMissingBlockAndReuseOverlappingChecks) {
+    for (bool fail_on_lease : {false, true}) {
+        int checks[12] = {};
+        int grants[12] = {};
+        auto check = [&](size_t index, bool lease) {
+            EXPECT_EQ(++(lease ? grants : checks)[index], 1);
+            return index != 9 || lease != fail_on_lease;
+        };
+        EXPECT_EQ(detail::LastReadableWindowEnd(12, 4, 1, check), 9u);
+        EXPECT_EQ(checks[9], 1);
+        EXPECT_EQ(grants[9], fail_on_lease ? 1 : 0);
+    }
+}
+
+TEST_F(BatchProbePolicyTest, SlidingWindowLeasesOnlySelectedStoreKeys) {
+    MasterService service(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(60000).build());
+    const auto context = PrepareSimpleSegment(service);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    for (const auto& key : {"a", "b", "c", "d", "e", "f", "g"}) {
+        PutCompletedObject(service, context.client_id, key, config);
+    }
+    const auto old = Deadline(service, "a");
+    const auto partial = Deadline(service, "g");
+    const auto chosen = Deadline(service, "e");
+    const std::vector<std::string> keys = {"a", "b", "c", "d", "", "",
+                                           "e", "f", "g", "missing"};
+    ExpectResults(service.BatchProbeKey({ProbeLeaseMode::LastHitOnly, 3, 1, 2},
+                                        keys, TenantId::Default()),
+                  {false, false, true, true, true, true, true, true, false,
+                   false});
+    EXPECT_EQ(Deadline(service, "a"), old);
+    EXPECT_EQ(Deadline(service, "g"), partial);
+    EXPECT_GT(Deadline(service, "e"), chosen);
+}
+
+TEST_F(BatchProbePolicyTest, SlidingWindowHonorsStrideAndValidatesLayout) {
+    MasterService service;
+    const auto tenant = TenantId::Default();
+    ExpectResults(service.BatchProbeKey({ProbeLeaseMode::LastHitOnly, 2, 2},
+                                        {"", "", "", "absent"}, tenant),
+                  {true, true, false, false});
+    ExpectResults(service.BatchProbeKey({ProbeLeaseMode::LastHitOnly, 4, 1},
+                                        {"", "", ""}, tenant),
+                  {false, false, false});
+    for (const auto& policy : std::vector<GrantLeasePolicy>{
+             {ProbeLeaseMode::LastHitOnly, 0, 1},
+             {ProbeLeaseMode::LastHitOnly, 2, 1, 0},
+             {ProbeLeaseMode::LastHitOnly, 2, 1, 3},
+             {ProbeLeaseMode::None, 2, 1}}) {
+        auto result = service.BatchProbeKey(policy, {"a", "b"}, tenant);
+        ASSERT_EQ(result.size(), 2u);
+        for (const auto& item : result) {
+            ASSERT_FALSE(item.has_value());
+            EXPECT_EQ(item.error(), ErrorCode::INVALID_PARAMS);
+        }
+    }
+}
 
 TEST_F(BatchProbePolicyTest, NonePreservesReadAndSoftPinDeadlines) {
     MasterService service(

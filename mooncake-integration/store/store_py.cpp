@@ -2701,7 +2701,8 @@ PYBIND11_MODULE(_store, m) {
             "batch_probe_key",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys, const std::string &policy,
-               uint64_t candidate_size) {
+               uint64_t candidate_size, uint64_t candidate_stride,
+               uint64_t keys_per_block) {
                 GrantLeasePolicy lease_policy;
                 if (policy == "none") {
                     lease_policy.lease_mode = ProbeLeaseMode::None;
@@ -2712,6 +2713,8 @@ PYBIND11_MODULE(_store, m) {
                                           policy);
                 }
                 lease_policy.candidate_size = candidate_size;
+                lease_policy.candidate_stride = candidate_stride;
+                lease_policy.keys_per_block = keys_per_block;
                 if (!self.is_client_initialized()) {
                     return std::vector<int>(
                         keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
@@ -2720,7 +2723,11 @@ PYBIND11_MODULE(_store, m) {
                 return self.store_->batchProbeKey(keys, lease_policy);
             },
             py::arg("keys"), py::arg("policy") = "none",
-            py::arg("candidate_size") = 1,
+            py::arg("candidate_size") = 1, py::arg("candidate_stride") = 0,
+            py::arg("keys_per_block") = 1,
+            "Positive stride: LastHitOnly returns a selected-window mask. "
+            "Size and stride count blocks. Empty slots are Host hits. "
+            "Zero stride: "
             "Per-key existence results: 1 if readable, 0 if missing, and "
             "negative values on error. none grants no leases. LastHitOnly "
             "leases the last all-1 group of candidate_size results; failed "
