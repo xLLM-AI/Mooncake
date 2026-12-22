@@ -1802,7 +1802,7 @@ TEST_F(AscendDirectTransportTest, MetadataScansNestedRegistrationRanges) {
                                              "cpu:0", true, true),
               0);
     ASSERT_TRUE(transport->meta()
-                    ->getCachedSegmentDescByID(LOCAL_SEGMENT_ID)
+                    ->getSegmentDescByID(LOCAL_SEGMENT_ID)
                     ->buffer_range_index.overlaps());
     addRemoteSegment(transport->meta(),
                      {1, "remote_server", "192.168.1.200", 40000});

@@ -358,7 +358,7 @@ Status AscendDirectTransport::submitTransfer(
         // Only context-less submitters need metadata. Preflight every range
         // against one immutable snapshot before publishing any task.
         const auto local_desc =
-            metadata_->getCachedSegmentDescByID(LOCAL_SEGMENT_ID);
+            metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
         const bool use_range_index = CanUseLocalBufferIndex(local_desc.get());
         engine_ids.reserve(entries.size());
         for (const auto& request : entries) {
@@ -406,7 +406,7 @@ Status AscendDirectTransport::submitTransferTask(
         current_engine_id == kNoBoundContext && !task_list.empty();
     const auto local_desc =
         route_by_registration
-            ? metadata_->getCachedSegmentDescByID(LOCAL_SEGMENT_ID)
+            ? metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID)
             : std::shared_ptr<SegmentDesc>{};
     const bool use_range_index =
         route_by_registration && CanUseLocalBufferIndex(local_desc.get());
