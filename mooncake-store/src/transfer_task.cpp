@@ -1962,6 +1962,20 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             }
             handle = store_buffer_allocator_->allocate(bytes);
         }
+        if (!handle && bytes <= store_buffer_allocator_->size()) {
+            // Other in-flight batches can still own staging. Retry outside
+            // the submitter lock, but never wait for the full transfer timeout:
+            // the caller may itself hold an earlier batch until submit returns.
+            using Clock = std::chrono::steady_clock;
+            const auto until = std::min(
+                deadline, Clock::now() + std::chrono::milliseconds(200));
+            while (!handle && Clock::now() < until) {
+                std::this_thread::sleep_until(std::min(
+                    until, Clock::now() + std::chrono::milliseconds(1)));
+                if (Clock::now() >= until) break;
+                handle = store_buffer_allocator_->allocate(bytes);
+            }
+        }
         if (!handle) {
             LOG(WARNING) << "PREFILL_DIAG event=store_staging_exhausted"
                          << " requested_bytes=" << bytes

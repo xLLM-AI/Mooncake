@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "client_buffer.h"
 #include "types.h"
 #include "pinned_buffer_pool.h"
 #if defined(USE_CUDA) || defined(MOONCAKE_TEST_CUDA_H2D)
@@ -32,7 +33,7 @@ class TransferSubmitterTestPeer {
         submitter.before_store_state_for_test_ = std::move(fn);
     }
 
-    static const ClientBufferAllocator* StorePool(
+    static ClientBufferAllocator* StorePool(
         const TransferSubmitter& submitter) {
         return submitter.store_buffer_allocator_.get();
     }
@@ -584,6 +585,27 @@ TEST_F(TransferTaskTest, OwnedStoreGetAndPutRespectAdmissionDeadline) {
     std::this_thread::sleep_until(deadline);
     EXPECT_EQ(late_read->get(), ErrorCode::TRANSFER_FAIL);
     EXPECT_EQ(local, std::vector<char>(128, 'x'));
+
+    // Reserve the pool as if another transfer still owned its staging.
+    auto* pool = TransferSubmitterTestPeer::StorePool(submitter);
+    ASSERT_NE(pool, nullptr);
+    auto held = pool->allocate(pool->size());
+    ASSERT_TRUE(held.has_value());
+    const auto cutoff =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+    EXPECT_FALSE(submitter.submit(replica, slices, TransferRequest::READ,
+                                  nullptr, 0, TransferIntent::kForegroundGet,
+                                  cutoff));
+    EXPECT_GE(std::chrono::steady_clock::now(), cutoff);
+    std::thread release([&held] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        held.reset();
+    });
+    auto retried = submitter.submit(replica, slices, TransferRequest::READ);
+    release.join();
+    ASSERT_TRUE(retried.has_value());
+    EXPECT_EQ(retried->get(), ErrorCode::OK);
+    EXPECT_EQ(local, remote);
 }
 #endif
 
