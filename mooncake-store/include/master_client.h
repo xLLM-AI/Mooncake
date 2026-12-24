@@ -206,8 +206,7 @@ class MasterClient {
     [[nodiscard]] tl::expected<GetReplicaListResponse, ErrorCode>
     GetReplicaList(const std::string& object_key);
     [[nodiscard]] tl::expected<GetReplicaListResponse, ErrorCode>
-    GetReplicaList(const std::string& object_key, const std::string& tenant_id,
-                   bool reserve_transfer_tail = false);
+    GetReplicaList(const std::string& object_key, const std::string& tenant_id);
 
     /**
      * @brief Retrieves replica lists for object keys that match a regex
@@ -231,8 +230,7 @@ class MasterClient {
     BatchGetReplicaList(const std::vector<std::string>& object_keys);
     [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& object_keys,
-                        const std::string& tenant_id,
-                        bool reserve_transfer_tail = false);
+                        const std::string& tenant_id);
 
     /**
      * @brief Read-only variants of GetReplicaList / BatchGetReplicaList.

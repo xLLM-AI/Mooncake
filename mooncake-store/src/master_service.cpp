@@ -2329,43 +2329,15 @@ size_t MasterService::EraseReplicasWithCacheTotalAccounting(
 
 void MasterService::GrantWriteAdmission(Replica::Descriptor& descriptor) const {
     if (!descriptor.is_memory_replica()) return;
-    // A lost revoke must also be safe: stop admitting before the processing
-    // replica can be replaced, and reserve a tail before stale-write release.
-    // For legacy short release configurations retain at least the same
-    // duration for uncertainty as for admission. Use milliseconds so a
-    // one-second release interval still has a positive admission window.
-    using Ms = std::chrono::milliseconds;
-    const auto release =
-        std::chrono::duration_cast<Ms>(put_start_release_timeout_sec_);
-    const auto tail =
-        std::min(release / 2,
-                 std::chrono::duration_cast<Ms>(kStoreTransferFailureLease));
-    const auto budget = std::max(
-        Ms::zero(),
-        std::min(
-            {std::chrono::duration_cast<Ms>(kStoreTransferWait),
-             std::chrono::duration_cast<Ms>(put_start_discard_timeout_sec_),
-             release - tail}));
+    const auto budget =
+        std::min(kStoreTransferWait, put_start_discard_timeout_sec_);
     descriptor.get_memory_descriptor().write_admission_ttl_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(budget).count();
 }
 
-void MasterService::QuarantineRevokedMemory(std::vector<Replica>& replicas) {
-    std::vector<Replica> memory;
-    for (auto& replica : replicas) {
-        if (replica.is_memory_replica())
-            memory.emplace_back(std::move(replica));
-    }
-    if (memory.empty()) return;
-    std::lock_guard lock(discarded_replicas_mutex_);
-    discarded_replicas_.emplace_back(
-        std::move(memory),
-        std::chrono::system_clock::now() + kStoreTransferFailureLease);
-}
-
 void MasterService::FinalizeRemovedReplicasAfterDurable(
-    const OpLogEntry& durable_entry, const std::vector<ReplicaID>& replica_ids,
-    bool quarantine_memory) {
+    const OpLogEntry& durable_entry,
+    const std::vector<ReplicaID>& replica_ids) {
     if (replica_ids.empty()) {
         return;
     }
@@ -2404,7 +2376,6 @@ void MasterService::FinalizeRemovedReplicasAfterDurable(
     FreeDfsReplicas(metadata.user_key, erased_replicas);
     CancelPromotionTaskForRemovedReplicas(metadata, accessor.GetState(),
                                           erased_replica_ids);
-    if (quarantine_memory) QuarantineRevokedMemory(erased_replicas);
     if (!metadata.IsValid()) {
         accessor.Erase(previous_media);
     } else {
@@ -5260,8 +5231,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
 }
 
 auto MasterService::GetReplicaList(const std::string& key,
-                                   const TenantId& tenant_id,
-                                   bool reserve_transfer_tail)
+                                   const TenantId& tenant_id)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
@@ -5277,7 +5247,7 @@ auto MasterService::GetReplicaList(const std::string& key,
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
         return ReadReplicaList(object_id.tenant_id, key, accessor.Get(),
-                               follow_ups, reserve_transfer_tail);
+                               follow_ups);
     }();
     // RO accessor released. Safe to take a fresh RW accessor now.
     follow_ups.Run(*this);
@@ -5287,8 +5257,7 @@ auto MasterService::GetReplicaList(const std::string& key,
 auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                                     const std::string& key,
                                     const ObjectMetadata& metadata,
-                                    ReadFollowUps& follow_ups,
-                                    bool reserve_transfer_tail)
+                                    ReadFollowUps& follow_ups)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
     auto replica_list = GetReadableReplicaDescriptors(metadata);
     if (dfs_allocator_) {
@@ -5325,16 +5294,7 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
     // Grant a lease to the object so it will not be removed
     // when the client is reading it. Read path is group-agnostic: only the
     // object's own lease is refreshed.
-    const bool reserve_tail =
-        reserve_transfer_tail &&
-        std::any_of(
-            replica_list.begin(), replica_list.end(),
-            [](const auto& replica) { return replica.is_memory_replica(); });
-    const auto ttl =
-        std::chrono::milliseconds(default_kv_lease_ttl_) +
-        (reserve_tail ? kStoreTransferFailureLease : std::chrono::seconds(0));
-    metadata.GrantReadLease(ttl);
-    if (reserve_tail) metadata.GrantProtectedReadLease(ttl);
+    metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
 
     // Promotion-on-hit eligibility: only when no MEMORY replica is
     // present but at least one LOCAL_DISK replica is. Decided here while
@@ -5366,10 +5326,9 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
         }
     }
 
-    GetReplicaListResponse response(std::move(replica_list), ttl.count(),
-                                    metadata.GetPart(0).checksum());
-    if (reserve_tail) response.transfer_ttl_ms = default_kv_lease_ttl_;
-    return response;
+    return GetReplicaListResponse(std::move(replica_list),
+                                  default_kv_lease_ttl_,
+                                  metadata.GetPart(0).checksum());
 }
 
 void MasterService::ReadFollowUps::Run(MasterService& service) const {
@@ -5417,8 +5376,7 @@ auto MasterService::ReadReplicaListForAdmin(const ObjectMetadata& metadata)
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
-                                   const TenantId& tenant_id,
-                                   bool reserve_transfer_tail) {
+                                   const TenantId& tenant_id) {
     using GetResult = tl::expected<GetReplicaListResponse, ErrorCode>;
 
     assert(tenant_id.IsValid());
@@ -5440,7 +5398,7 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
             continue;
         }
         results[i] = ReadReplicaList(normalized_tenant, keys[i], accessor.Get(),
-                                     follow_ups, reserve_transfer_tail);
+                                     follow_ups);
     }
     follow_ups.Run(*this);
     return results;
@@ -6419,7 +6377,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
                 [this, removed_ids = std::move(removed_ids)](
                     const OpLogEntry& durable_entry) {
                     FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                        removed_ids, true);
+                                                        removed_ids);
                 });
         } else {
             persist_result = AppendReservedOpLogWithDurableFinalize(
@@ -6430,7 +6388,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
                 [this, removed_ids = std::move(removed_ids)](
                     const OpLogEntry& durable_entry) {
                     FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                        removed_ids, true);
+                                                        removed_ids);
                 });
         }
         if (!persist_result) {
@@ -6439,14 +6397,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         return {};
     }
 
-    auto revoked = PopReplicasWithCacheTotalAccounting(metadata, target_pred);
-    std::vector<ReplicaID> revoked_ids;
-    revoked_ids.reserve(revoked.size());
-    for (const auto& replica : revoked) revoked_ids.push_back(replica.id());
-    dynamic_replication_.RecordReplicaRemoval(metadata, revoked_ids);
-    ReleaseLocalDiskUsage(revoked);
-    FreeDfsReplicas(key, revoked);
-    QuarantineRevokedMemory(revoked);
+    EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
     metadata.ClearPendingSoftPinIfNoViableReplica();
     metadata.ClearSessionTagIfNoViableReplica();
     if (!metadata.IsValid()) {
@@ -8037,8 +7988,7 @@ tl::expected<void, ErrorCode> MasterService::MarkRemovedAndPersist(
 tl::expected<void, ErrorCode> MasterService::CheckRemovable(
     const ObjectMetadata& metadata, const route::ObjectState& state, bool force,
     std::chrono::system_clock::time_point now) {
-    if (metadata.HasProtectedReaders(now) ||
-        (!force && !metadata.IsLeaseExpired(now))) {
+    if (!force && !metadata.IsLeaseExpired(now)) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
     }
     /**

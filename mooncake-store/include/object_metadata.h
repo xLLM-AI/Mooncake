@@ -320,18 +320,6 @@ struct ObjectMetadata {
         lease_->GrantReadLease(ttl);
     }
 
-    void GrantProtectedReadLease(std::chrono::milliseconds ttl) const {
-        protected_read_lease_.GrantReadLease(ttl);
-    }
-
-    bool HasProtectedReaders(std::chrono::system_clock::time_point now) const {
-        return !protected_read_lease_.IsExpired(now);
-    }
-
-    // Separate from the group lease: force may override legacy eviction
-    // protection, but must not revoke an issued transfer grant.
-    mutable Lease protected_read_lease_;
-
     // Whether the authoritative lease is expired.
     bool IsLeaseExpired() const {
         SpinLocker locker(&lock);

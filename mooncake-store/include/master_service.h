@@ -408,8 +408,7 @@ class MasterService {
      * @return ErrorCode::OK on success, ErrorCode::REPLICA_IS_NOT_READY if not
      * ready
      */
-    auto GetReplicaList(const std::string& key, const TenantId& tenant_id,
-                        bool reserve_transfer_tail = false)
+    auto GetReplicaList(const std::string& key, const TenantId& tenant_id)
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
 
     /**
@@ -426,8 +425,7 @@ class MasterService {
      */
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& keys,
-                        const TenantId& tenant_id,
-                        bool reserve_transfer_tail = false);
+                        const TenantId& tenant_id);
 
     /**
      * @brief Read-only batch replica list query for admin use.
@@ -1378,9 +1376,7 @@ class MasterService {
         const std::vector<std::string>& previous_media_hint = {});
     void FinalizeRemovedReplicasAfterDurable(
         const OpLogEntry& durable_entry,
-        const std::vector<ReplicaID>& replica_ids,
-        bool quarantine_memory = false);
-    void QuarantineRevokedMemory(std::vector<Replica>& replicas);
+        const std::vector<ReplicaID>& replica_ids);
     void GrantWriteAdmission(Replica::Descriptor& descriptor) const;
     // The durable finalizers of a decision taken under a key's lock that was
     // let go of before the OpLog entry became durable. Those that name the
@@ -1941,7 +1937,7 @@ class MasterService {
     // for when no key is held goes to `follow_ups`.
     auto ReadReplicaList(const TenantId& tenant_id, const std::string& key,
                          const ObjectMetadata& metadata,
-                         ReadFollowUps& follow_ups, bool reserve_transfer_tail)
+                         ReadFollowUps& follow_ups)
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
     // An admin read of an object, which leaves it as it is.
     auto ReadReplicaListForAdmin(const ObjectMetadata& metadata) const

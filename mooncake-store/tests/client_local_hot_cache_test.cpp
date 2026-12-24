@@ -1586,8 +1586,7 @@ TEST_F(LocalHotCacheTest, AdmissionSketchNotIncrementedOnCacheHit) {
     replicas.emplace_back(replica);
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    QueryResult query_result(std::move(replicas), deadline, std::nullopt,
-                             std::nullopt, deadline);
+    QueryResult query_result(std::move(replicas), deadline);
 
     const uint8_t count_before = client->GetAdmissionCount(key);
     EXPECT_EQ(count_before, 0);

@@ -390,19 +390,6 @@ WrappedMasterService::GetReplicaListByRegex(const std::string& str,
 tl::expected<GetReplicaListResponse, ErrorCode>
 WrappedMasterService::GetReplicaList(const std::string& key,
                                      const std::string& tenant_id) {
-    return GetReplicaListImpl(key, tenant_id, false);
-}
-
-tl::expected<GetReplicaListResponse, ErrorCode>
-WrappedMasterService::GetReplicaListForTransfer(const std::string& key,
-                                                const std::string& tenant_id) {
-    return GetReplicaListImpl(key, tenant_id, true);
-}
-
-tl::expected<GetReplicaListResponse, ErrorCode>
-WrappedMasterService::GetReplicaListImpl(const std::string& key,
-                                         const std::string& tenant_id,
-                                         bool reserve_transfer_tail) {
     if (!IsServing()) return kUnavailable;
     return execute_rpc(
         "GetReplicaList",
@@ -412,8 +399,8 @@ WrappedMasterService::GetReplicaListImpl(const std::string& key,
                     ? std::string_view(tenant_id)
                     : TenantId::kDefaultValue,
                 [&](const TenantId& resolved_tenant_id) {
-                    auto result = master_service_.GetReplicaList(
-                        key, resolved_tenant_id, reserve_transfer_tail);
+                    auto result =
+                        master_service_.GetReplicaList(key, resolved_tenant_id);
                     // Tell the reader which scope the
                     // object actually lives in, so its
                     // disk-replica verify requests can
@@ -434,19 +421,6 @@ WrappedMasterService::GetReplicaListImpl(const std::string& key,
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
                                           const std::string& tenant_id) {
-    return BatchGetReplicaListImpl(keys, tenant_id, false);
-}
-
-std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-WrappedMasterService::BatchGetReplicaListForTransfer(
-    const std::vector<std::string>& keys, const std::string& tenant_id) {
-    return BatchGetReplicaListImpl(keys, tenant_id, true);
-}
-
-std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-WrappedMasterService::BatchGetReplicaListImpl(
-    const std::vector<std::string>& keys, const std::string& tenant_id,
-    bool reserve_transfer_tail) {
     if (!IsServing())
         return UnavailableBatch<GetReplicaListResponse>(keys.size());
     ScopedVLogTimer timer(1, "BatchGetReplicaList");
@@ -462,8 +436,8 @@ WrappedMasterService::BatchGetReplicaListImpl(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
         keys.size(), [&](const TenantId& resolved_tenant_id) {
-            auto batch = master_service_.BatchGetReplicaList(
-                keys, resolved_tenant_id, reserve_transfer_tail);
+            auto batch =
+                master_service_.BatchGetReplicaList(keys, resolved_tenant_id);
             for (auto& result : batch) {
                 if (result) {
                     result->resolved_tenant_id = resolved_tenant_id.value();
@@ -2453,8 +2427,6 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::GetReplicaListByRegex,
         &WrappedMasterService::GetReplicaList,
         &WrappedMasterService::BatchGetReplicaList,
-        &WrappedMasterService::GetReplicaListForTransfer,
-        &WrappedMasterService::BatchGetReplicaListForTransfer,
         &WrappedMasterService::PutStart, &WrappedMasterService::PutEnd,
         &WrappedMasterService::PutRevoke, &WrappedMasterService::BatchPutStart,
         &WrappedMasterService::BatchPutEnd,

@@ -49,8 +49,6 @@ class QueryResult {
     const std::vector<Replica::Descriptor> replicas;
     /** @brief Time point when the lease for this key expires */
     const std::chrono::steady_clock::time_point lease_timeout;
-    const std::optional<std::chrono::steady_clock::time_point>
-        transfer_deadline;
     /** @brief Optional full-object checksum */
     const std::optional<uint64_t> object_checksum;
     /** @brief Tenant scope the master resolved the query to, when the master
@@ -61,12 +59,9 @@ class QueryResult {
         std::vector<Replica::Descriptor>&& replicas_param,
         std::chrono::steady_clock::time_point lease_timeout_param,
         std::optional<uint64_t> object_checksum_param = std::nullopt,
-        std::optional<std::string> resolved_tenant_id_param = std::nullopt,
-        std::optional<std::chrono::steady_clock::time_point>
-            transfer_deadline_param = std::nullopt)
+        std::optional<std::string> resolved_tenant_id_param = std::nullopt)
         : replicas(std::move(replicas_param)),
           lease_timeout(lease_timeout_param),
-          transfer_deadline(transfer_deadline_param),
           object_checksum(object_checksum_param),
           resolved_tenant_id(std::move(resolved_tenant_id_param)) {}
 
@@ -1041,8 +1036,6 @@ class Client {
     // Internal async range submission helpers (return the transfer future).
     // Used by the synchronous TransferReadRange/WriteRange and the batch
     bool UsesOwnedStoreTransfers() const;
-    std::chrono::steady_clock::time_point StoreReadDeadline(
-        const QueryResult& query) const;
     std::chrono::steady_clock::time_point StoreWriteDeadline(
         const Replica::Descriptor& replica,
         std::chrono::steady_clock::time_point started) const;

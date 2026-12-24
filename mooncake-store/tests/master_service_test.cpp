@@ -1139,7 +1139,7 @@ ReplicateConfig DfsOnlyConfig() {
     return config;
 }
 
-TEST_F(MasterServiceTest, StoreReadFailureTailIsOptIn) {
+TEST_F(MasterServiceTest, StoreReadsUseConfiguredLease) {
     MasterServiceConfig config;
     config.default_kv_lease_ttl = 1000;
     MasterService service(config);
@@ -1153,27 +1153,32 @@ TEST_F(MasterServiceTest, StoreReadFailureTailIsOptIn) {
     ASSERT_TRUE(
         service.PutEnd(context.client_id, key, tenant, ReplicaType::MEMORY));
 
-    const auto legacy = service.GetReplicaList(key, tenant);
-    ASSERT_TRUE(legacy);
-    EXPECT_FALSE(legacy->transfer_ttl_ms.has_value());
-    EXPECT_EQ(legacy->lease_ttl_ms, config.default_kv_lease_ttl);
+    const auto single = service.GetReplicaList(key, tenant);
+    ASSERT_TRUE(single);
+    EXPECT_EQ(single->lease_ttl_ms, config.default_kv_lease_ttl);
 
-    const auto owned = service.BatchGetReplicaList({key}, tenant, true);
-    ASSERT_EQ(owned.size(), 1u);
-    ASSERT_TRUE(owned.front());
-    ASSERT_TRUE(owned.front()->transfer_ttl_ms.has_value());
-    const auto removed = service.Remove(key, tenant, /*force=*/true);
+    const auto batch = service.BatchGetReplicaList({key}, tenant);
+    ASSERT_EQ(batch.size(), 1u);
+    ASSERT_TRUE(batch.front());
+    EXPECT_EQ(batch.front()->lease_ttl_ms, config.default_kv_lease_ttl);
+    {
+        MasterServiceTestPeer::MetadataAccessorRO accessor(
+            &service,
+            MasterServiceTestPeer(service).MakeObjectIdentityForRequest(
+                key, tenant));
+        ASSERT_TRUE(accessor.Exists());
+        EXPECT_LE(accessor.Get().EvictionDeadline(),
+                  std::chrono::system_clock::now() +
+                      std::chrono::milliseconds(config.default_kv_lease_ttl));
+    }
+    const auto removed = service.Remove(key, tenant, /*force=*/false);
     ASSERT_FALSE(removed.has_value());
     EXPECT_EQ(removed.error(), ErrorCode::OBJECT_HAS_LEASE);
-    EXPECT_EQ(*owned.front()->transfer_ttl_ms, config.default_kv_lease_ttl);
-    EXPECT_EQ(
-        owned.front()->lease_ttl_ms,
-        config.default_kv_lease_ttl +
-            std::chrono::milliseconds(kStoreTransferFailureLease).count());
+    EXPECT_TRUE(service.Remove(key, tenant, /*force=*/true));
 }
 
 TEST_F(MasterServiceTest, ShortStoreWriteWindowKeepsNonzeroAdmission) {
-    for (int release_seconds : {2, 120, 121}) {
+    for (int release_seconds : {2, 3}) {
         MasterServiceConfig settings;
         settings.put_start_discard_timeout_sec = 1;
         settings.put_start_release_timeout_sec = release_seconds;
@@ -1232,7 +1237,7 @@ TEST_F(MasterServiceTest, ProtectedWriteFinalizationIsAttemptScoped) {
     EXPECT_TRUE(service.GetReplicaList(key, tenant));
 }
 
-TEST_F(MasterServiceTest, FailedStoreWriteDoesNotImmediatelyReuseReplica) {
+TEST_F(MasterServiceTest, RevokedStoreWriteReleasesMemory) {
     MasterService service;
     const auto segment = PrepareSimpleSegment(service);
     ReplicateConfig config;
@@ -1243,16 +1248,17 @@ TEST_F(MasterServiceTest, FailedStoreWriteDoesNotImmediatelyReuseReplica) {
     const auto& memory = first->front().get_memory_descriptor();
     ASSERT_TRUE(memory.write_admission_ttl_ms.has_value());
     EXPECT_GT(*memory.write_admission_ttl_ms, 0u);
+    const auto allocated = service.GetSegmentsDetail();
+    ASSERT_TRUE(allocated);
+    ASSERT_EQ(allocated->size(), 1u);
+    ASSERT_GT(allocated->front().allocator_used_bytes, 0u);
     ASSERT_TRUE(service.PutRevoke(segment.client_id, "store-old",
                                   TenantId::Default(), ReplicaType::MEMORY));
     EXPECT_FALSE(service.GetReplicaList("store-old", TenantId::Default()));
-    auto second = service.PutStart(segment.client_id, "store-new",
-                                   TenantId::Default(), kSize, config);
-    ASSERT_TRUE(second.has_value());
-    EXPECT_NE(memory.buffer_descriptor.buffer_address_,
-              second->front()
-                  .get_memory_descriptor()
-                  .buffer_descriptor.buffer_address_);
+    const auto segments = service.GetSegmentsDetail();
+    ASSERT_TRUE(segments);
+    ASSERT_EQ(segments->size(), 1u);
+    EXPECT_EQ(segments->front().allocator_used_bytes, 0u);
 }
 
 TEST_F(MasterServiceTest, DfsOnlyLifecyclePathsReleaseTheExtent) {

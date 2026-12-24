@@ -1462,16 +1462,6 @@ bool Client::EnableClassicRdmaHostBufferStaging() {
            transfer_submitter_->enableClassicRdmaHostBufferStaging();
 }
 
-std::chrono::steady_clock::time_point Client::StoreReadDeadline(
-    const QueryResult& query) const {
-    // The master grants the normal read window plus a fallback tail. Do not
-    // spend the tail on queued work, even when cancel/release is undelivered.
-    if (!UsesOwnedStoreTransfers()) return query.lease_timeout;
-    // No new admission against an old master that did not allocate a tail.
-    return query.transfer_deadline.value_or(
-        std::chrono::steady_clock::time_point::min());
-}
-
 std::chrono::steady_clock::time_point Client::StoreWriteDeadline(
     const Replica::Descriptor& replica,
     std::chrono::steady_clock::time_point started) const {
@@ -1557,19 +1547,14 @@ tl::expected<QueryResult, ErrorCode> Client::Query(
     const std::string& object_key) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto result = master_client_.GetReplicaList(
-        object_key, master_client_.tenant_id(), UsesOwnedStoreTransfers());
+    auto result = master_client_.GetReplicaList(object_key);
     if (!result) {
         return tl::unexpected(result.error());
     }
     return tl::expected<QueryResult, ErrorCode>(
         tl::in_place, std::move(result.value().replicas),
         start_time + std::chrono::milliseconds(result.value().lease_ttl_ms),
-        result.value().object_checksum, result.value().resolved_tenant_id,
-        result.value().transfer_ttl_ms.has_value()
-            ? std::optional(start_time + std::chrono::milliseconds(
-                                             *result.value().transfer_ttl_ms))
-            : std::nullopt);
+        result.value().object_checksum, result.value().resolved_tenant_id);
 }
 
 tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
@@ -1595,8 +1580,7 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
     const std::vector<std::string>& object_keys, const std::string& tenant_id) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto response = master_client_.BatchGetReplicaList(
-        object_keys, tenant_id, UsesOwnedStoreTransfers());
+    auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id);
 
     // Check if we got the expected number of responses
     if (response.size() != object_keys.size()) {
@@ -1619,12 +1603,7 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
                 start_time +
                     std::chrono::milliseconds(response[i].value().lease_ttl_ms),
                 response[i].value().object_checksum,
-                response[i].value().resolved_tenant_id,
-                response[i].value().transfer_ttl_ms.has_value()
-                    ? std::optional(start_time +
-                                    std::chrono::milliseconds(
-                                        *response[i].value().transfer_ttl_ms))
-                    : std::nullopt);
+                response[i].value().resolved_tenant_id);
         } else {
             results.emplace_back(tl::unexpected(response[i].error()));
         }
@@ -1784,11 +1763,11 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
         err = ReadDfsReplica(object_key, replica, slices);
     } else {
         if (replica.is_memory_replica() && UsesOwnedStoreTransfers() &&
-            std::chrono::steady_clock::now() >= StoreReadDeadline(query_result))
+            query_result.IsLeaseExpired())
             err = ErrorCode::LEASE_EXPIRED;
         else
             err = TransferRead(replica, slices, TransferIntent::kForegroundGet,
-                               StoreReadDeadline(query_result));
+                               query_result.lease_timeout);
     }
 
     // Release the cache block after transfer completes (memcpy is done)
@@ -1864,7 +1843,7 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
     }
 
     auto t0_get = std::chrono::steady_clock::now();
-    const auto deadline = StoreReadDeadline(query_result);
+    const auto deadline = query_result.lease_timeout;
     if (UsesOwnedStoreTransfers() &&
         std::chrono::steady_clock::now() >= deadline)
         return tl::unexpected(ErrorCode::LEASE_EXPIRED);
@@ -1988,7 +1967,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             continue;
         }
 
-        const auto deadline = StoreReadDeadline(query_result);
+        const auto deadline = query_result.lease_timeout;
         if (replica.is_memory_replica() && UsesOwnedStoreTransfers() &&
             std::chrono::steady_clock::now() >= deadline) {
             results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
