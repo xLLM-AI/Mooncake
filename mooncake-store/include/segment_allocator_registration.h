@@ -27,6 +27,7 @@ class SegmentAllocatorRegistration {
     void Invalidate();
     std::shared_ptr<BufferAllocatorBase> allocator_;
     UUID segment_id_{};
+    bool replay_only_{};
     SegmentLifetime allocation_lifetime_;
     SegmentLifetime buffer_lifetime_;
     std::shared_ptr<ClientLivenessRecord> client_liveness_;

@@ -8,6 +8,8 @@
 #include <vector>
 #include <thread>
 #include <atomic>
+#include <future>
+#include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include "master_service.h"
 #include "ha/snapshot/batch_oplog/codec.h"
@@ -53,6 +55,67 @@ KeyReplicaEntry MakeEntry(const Segment& segment, const std::string& key,
     return entry;
 }
 
+TEST(MasterRebuildReplayTest, OnlyAppliedInvalidateCanReleaseAllocation) {
+    using namespace std::chrono_literals;
+    auto owner = generate_uuid();
+    auto segment = MakeSegment("owner", 4096, 4096);
+    RebuildReplicaTable table;
+    table.BeginEpoch(43, owner);
+    std::promise<void> seen, resumed;
+    auto ready = resumed.get_future().share();
+    std::atomic<int> attempts{0};
+    RebuildReceiver receiver;
+    receiver.apply = [&](const RebuildBatch& batch) {
+        auto ack = table.Apply(batch, [](const auto&) { return true; });
+        if (batch.invalidate) {
+            if (++attempts == 1) {
+                ++ack.applied;  // An impossible ACK must not release the
+                                // address.
+            } else if (attempts == 2) {
+                seen.set_value();
+                ready.wait_for(5s);
+            }
+        }
+        return ack;
+    };
+    coro_rpc::coro_rpc_server server(1, 0, "127.0.0.1");
+    server.register_handler<&RebuildReceiver::Receive>(&receiver);
+    ASSERT_FALSE(server.async_start().hasResult());
+    segment.rebuild_endpoint = "127.0.0.1:" + std::to_string(server.port());
+    MasterService master(ReplayConfig(43));
+    ASSERT_TRUE(master.MountSegment(segment, owner));
+    auto allocate = [&](const std::string& key) {
+        return master.PutStart(owner, key, TenantId::Default(), 4096,
+                               ReplicateConfig{});
+    };
+    ASSERT_TRUE(allocate("a"));
+    ASSERT_TRUE(
+        master.PutEnd(owner, "a", TenantId::Default(), ReplicaType::MEMORY));
+    auto removed = std::async(std::launch::async, [&] {
+        return master.Remove("a", TenantId::Default(), true);
+    });
+    EXPECT_EQ(seen.get_future().wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(removed.wait_for(0s), std::future_status::timeout);
+    EXPECT_FALSE(allocate("b"));
+    resumed.set_value();
+    ASSERT_TRUE(removed.get());
+    ASSERT_TRUE(allocate("b"));
+    ASSERT_TRUE(
+        master.PutRevoke(owner, "b", TenantId::Default(), ReplicaType::MEMORY));
+    // No completion proof for b. Even an empty table cannot make X safe.
+    EXPECT_FALSE(allocate("c"));
+}
+
+TEST(MasterRebuildReplayTest, UnknownWritesCannotReuseRemountedGaps) {
+    auto owner = generate_uuid();
+    auto segment = MakeSegment("old-owner", 4096, 4096);
+    segment.rebuild_endpoint = std::string("127.0.0.1:12345");
+    MasterService master(ReplayConfig(44));
+    ASSERT_TRUE(master.ReMountSegment({segment}, owner));
+    EXPECT_FALSE(master.PutStart(owner, "writer", TenantId::Default(), 128,
+                                 ReplicateConfig{}));
+}
+
 TEST(MasterRebuildReplayTest, SnapshotRemountPreservesNewAllocationEpoch) {
     std::vector<char> bytes(4096, 'O');
     const auto segment =
@@ -62,7 +125,12 @@ TEST(MasterRebuildReplayTest, SnapshotRemountPreservesNewAllocationEpoch) {
     const auto old =
         MakeEntry(segment, "old-key", 128, segment.base, 99, {42, 99});
     RebuildReplicaTable table;
-    ASSERT_TRUE(table.Record(old, old.replicas.front()).value());
+    table.BeginEpoch(43, owner);
+    auto owns = [](const auto&) { return true; };
+    auto row = old;
+    RebuildBuffer(row.replicas.front()).segment_id_ = segment.id;
+    ASSERT_EQ(table.Apply({43, owner, 1, false, {row}}, owns).status,
+              ErrorCode::OK);
     StandbyObjectEntry object;
     object.key = old.key;
     object.metadata.client_id = owner;
@@ -96,7 +164,10 @@ TEST(MasterRebuildReplayTest, SnapshotRemountPreservesNewAllocationEpoch) {
                                 ReplicaType::MEMORY));
     auto latest = restored.GetCommittedRebuildEntry("new-key", "default");
     ASSERT_TRUE(latest);
-    ASSERT_TRUE(table.Record(*latest, latest->replicas.front()).value());
+    ASSERT_EQ(table.Apply({43, owner, 2, true, {row}}, owns).status,
+              ErrorCode::OK);
+    ASSERT_EQ(table.Apply({43, owner, 3, false, {*latest}}, owns).status,
+              ErrorCode::OK);
     const auto snapshot = table.Snapshot();
     ASSERT_EQ(snapshot.size(), 1);
     EXPECT_EQ(snapshot.front().key, "new-key");

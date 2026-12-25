@@ -333,6 +333,11 @@ ErrorCode ScopedSegmentAccess::ReMountSegment(
             return validation;
         }
         ErrorCode err = MountSegment(segment, client_id, client_liveness);
+        // A new primary cannot prove outstanding DMA on the unreported
+        // parts of this mapping has drained. Only replay exact reservations.
+        if (err == ErrorCode::OK && segment.rebuild_endpoint)
+            segment_manager_->mounted_segments_.at(segment.id)
+                .allocator_registration->replay_only_ = true;
         if (err == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
             err == ErrorCode::INTERNAL_ERROR) {
             LOG(ERROR) << "segment_name=" << segment.name

@@ -53,6 +53,7 @@
 #include "rpc_types.h"
 #include "replica.h"
 #include "rebuild_types.h"
+#include "rebuild_dispatch.h"
 #include "ha/ha_types.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
 #include "task_manager.h"
@@ -104,6 +105,9 @@ class PrefetchTaskMasterTest;
  */
 
 class MasterService {
+    // Outlives all metadata and discarded replica callbacks.
+    std::unique_ptr<RebuildDispatch> dispatch_;
+    std::atomic<bool> ordered_rebuild_{false};
     friend class MasterStoreBackend;
     friend class test::MasterServiceTestPeer;
     friend class test::PrefetchTaskMasterTest;
@@ -1224,6 +1228,9 @@ class MasterService {
         TenantId tenant_id;
         std::string user_key;
     };
+    KeyReplicaEntry DescribeRebuild(const ObjectIdentity&,
+                                    const ObjectMetadata&);
+    void TrackRebuild(const ObjectIdentity&, ObjectMetadata&, bool replay);
 
     // What the namespace policy may see and ask of this service.
     class PolicyStoreAccess final : public StoreControl {

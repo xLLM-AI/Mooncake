@@ -207,10 +207,6 @@ class WrappedMasterService {
         const std::vector<KeyReplicaEntry>& entries, const UUID& client_id,
         ViewVersionId view_version);
 
-    std::vector<tl::expected<KeyReplicaEntry, ErrorCode>>
-    BatchGetCommittedRebuildEntries(const std::vector<std::string>& keys,
-                                    const std::string& tenant_id);
-
     tl::expected<void, ErrorCode> ReMountNoFSegment(
         const std::vector<NoFSegment>& segments, const UUID& client_id);
 
@@ -456,8 +452,8 @@ class WrappedMasterService {
 
     void SetServing(bool on);
     bool IsServing() const {
-        return serving_state_.load(std::memory_order_acquire) !=
-                   StoreServingState::REBUILDING &&
+        return serving_state_.load(std::memory_order_acquire) ==
+                   StoreServingState::SERVING &&
                master_service_.GetRestoreLifecycleState() !=
                    MasterService::RestoreLifecycleState::kFailed;
     }

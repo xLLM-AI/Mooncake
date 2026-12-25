@@ -21,7 +21,7 @@ bool SegmentAllocatorRegistration::IsServing() const {
 
 std::unique_ptr<AllocatedBuffer> SegmentAllocatorRegistration::Allocate(
     size_t size) const {
-    if (!allocation_lifetime_.isAvailable()) {
+    if (replay_only_ || !allocation_lifetime_.isAvailable()) {
         return nullptr;
     }
     const auto record =

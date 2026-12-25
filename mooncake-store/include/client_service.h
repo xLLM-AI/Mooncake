@@ -17,6 +17,7 @@
 
 #include "client_metric.h"
 #include "rebuild_replica_table.h"
+#include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
@@ -1159,39 +1160,12 @@ class Client {
         const std::vector<size_t>& indices) const;
 
     // === HA rebuild: client-side helpers (impl in client_service.cpp) ===
-    tl::expected<void, ErrorCode> RecordCommittedReplicas(
-        const std::string& key, const std::string& tenant_id,
-        bool memory_committed = true);
-    std::vector<tl::expected<void, ErrorCode>> BatchRecordCommittedReplicas(
-        const std::vector<std::string>& keys, const std::string& tenant_id,
-        bool wait_for_ack = true);
-    // Is `ep` one of THIS client's mounted segments' te_endpoint? (Never
-    // compare against local_hostname_ -- a segment's te_endpoint =
-    // getLocalIpAndPort().)
-    bool IsMyEndpoint(const std::string& ep);
     // On reconnect, resend the whole local table to the (empty) new master.
     tl::expected<void, ErrorCode> ResendLocalReplicaTable(
-        ViewVersionId view_version);
-    // Background loop: poll getNotifies() and apply UPSERT entries.
-    void RebuildNotifyLoop();
-    tl::expected<void, ErrorCode> ApplyOwnedRebuildEntries(
-        const std::vector<KeyReplicaEntry>& entries);
-    struct PendingRebuildNotify;
-    using NotifyTicket = std::shared_ptr<PendingRebuildNotify>;
-    bool WaitForPendingNotifies(const std::vector<NotifyTicket>& tickets);
-    tl::expected<void, ErrorCode> WaitForOwnedReplays(
         ViewVersionId view_version);
     bool IsActiveOwnedReplica(const Replica::Descriptor& replica) const;
     tl::expected<void, ErrorCode> ReplayRebuildEntries(
         std::vector<KeyReplicaEntry>& entries, ViewVersionId view_version);
-    void SendUpsertNotify(const std::string& ep,
-                          const std::vector<KeyReplicaEntry>& entries,
-                          uint64_t request_id);
-    NotifyTicket ParkPendingNotify(const std::string& ep,
-                                   const std::vector<KeyReplicaEntry>& entries);
-    void FlushPendingNotifies();
-    // Caller holds local_replica_table_mutex_; all usage reads are O(1).
-    void UpdateRebuildFenceMetrics();
     bool ObserveRebuildEpoch(const PingResponse& response,
                              uint64_t connection_generation);
 
@@ -1215,48 +1189,14 @@ class Client {
     bool enable_ha_rebuild_{false};
     mutable std::mutex local_replica_table_mutex_;
     RebuildReplicaTable local_replica_table_;
-    bool rebuild_fence_warned_{false};
+    RebuildReceiver receiver_;
+    std::shared_ptr<coro_rpc::coro_rpc_server> rebuild_server_;
     std::optional<ViewVersionId> rebuild_replay_view_;
-    ViewVersionId rebuild_notify_view_{0};
     int64_t rebuild_master_epoch_{0};
     bool rebuild_connection_pending_{false};
     // Odd while ConnectMasterEndpoint is active, even after it finishes.
     std::atomic<uint64_t> rebuild_connection_generation_{0};
-    // Protected by local_replica_table_mutex_; false means an RPC is in flight,
-    // true means it failed and must be covered by a later snapshot retry.
-    std::map<uint64_t, bool> owned_replay_pending_;
-    uint64_t next_owned_replay_id_{1};
-    std::condition_variable owned_replay_cv_;
-    std::atomic<bool> rebuild_notify_thread_running_{false};
-    std::atomic<bool> rebuild_notifies_paused_{false};
-    std::atomic<uint64_t> rebuild_snapshot_count_{0};
-    std::thread rebuild_notify_thread_;  // polls getNotifies()
-    mutable std::mutex pending_notifies_mutex_;
-    struct PendingRebuildNotify {
-        std::string endpoint;
-        std::vector<KeyReplicaEntry> entries;
-        std::vector<char> encoded_entries;
-        uint64_t request_id{0};
-        enum class State { PENDING, ACKED, REJECTED, DROPPED };
-        State state{State::PENDING};  // protected by pending_notifies_mutex_
-        ErrorCode error{ErrorCode::RPC_TIMEOUT};  // same mutex
-        std::chrono::steady_clock::time_point created_at;
-        std::chrono::steady_clock::time_point next_retry;
-        size_t attempts{0};
-    };
-    std::unordered_map<uint64_t, NotifyTicket> pending_notifies_;
-    size_t pending_notify_entries_{0};
-    size_t pending_notify_bytes_{0};
-    static constexpr size_t kMaxPendingNotifies = 1024;
-    static constexpr size_t kMaxPendingNotifyEntries = 65536;
-    static constexpr size_t kMaxPendingNotifyBytes = 64 * 1024 * 1024;
-    static constexpr size_t kMaxNotifyAttempts = 12;
-    static constexpr auto kNotifyTtl = std::chrono::minutes(5);
-    void DropPendingNotifyLocked(uint64_t request_id, const char* reason,
-                                 bool capacity = false);
-    uint64_t next_notify_id_{1};
-    std::condition_variable pending_notifies_cv_;
-    std::atomic<int64_t> rebuild_notify_timeout_ms_{30000};
+
     std::function<void()> before_upsert_end_for_test_;
 
     // Segments in graceful unmount: readable by remote peers, not allocatable

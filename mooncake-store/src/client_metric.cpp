@@ -45,21 +45,8 @@ ClientMetric::ClientMetric(uint64_t interval_seconds,
       ssd_metric(labels),
       rebuild_failed_batches("client_rebuild_failed_batches_total",
                              "Failed metadata rebuild batches", labels),
-      rebuild_notify_capacity_drops(
-          "client_rebuild_notify_capacity_drops_total",
-          "Ownership notifications dropped by capacity", labels),
       rebuild_retries("client_rebuild_retries_total",
                       "HA metadata rebuild retries", labels),
-      rebuild_fence_exhausted("client_rebuild_fence_exhausted_total",
-                              "Ownership fence admissions rejected by budget",
-                              labels),
-      rebuild_fence_keys("client_rebuild_fence_keys",
-                         "Retained ownership key fences", labels),
-      rebuild_fence_bytes(
-          "client_rebuild_fence_bytes",
-          "Retained fence identity bytes (excluding node overhead)", labels),
-      rebuild_fence_ranges("client_rebuild_fence_ranges",
-                           "Retained ownership address fences", labels),
       dfs_metric(labels),
 #ifdef USE_NOF
       nof_metric(labels),
@@ -115,12 +102,7 @@ void ClientMetric::serialize(std::string& str) {
         master_client_metric.serialize(str);
     }
     rebuild_failed_batches.serialize(str);
-    rebuild_notify_capacity_drops.serialize(str);
     rebuild_retries.serialize(str);
-    rebuild_fence_exhausted.serialize(str);
-    rebuild_fence_keys.serialize(str);
-    rebuild_fence_bytes.serialize(str);
-    rebuild_fence_ranges.serialize(str);
     transfer_operation_metric.serialize(str);
     ssd_metric.serialize(str);
     dfs_metric.serialize(str);

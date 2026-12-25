@@ -427,10 +427,6 @@ class MasterClient {
         const std::vector<KeyReplicaEntry>& entries,
         ViewVersionId view_version);
 
-    [[nodiscard]] std::vector<tl::expected<KeyReplicaEntry, ErrorCode>>
-    BatchGetCommittedRebuildEntries(const std::vector<std::string>& keys,
-                                    const std::string& tenant_id);
-
     /**
      * @brief Tell the new empty master that this client has resent all
      * metadata. The master starts serving after every expected client reports

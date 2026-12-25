@@ -327,7 +327,21 @@ inline ReplicaWriteMode DetermineReplicaWriteMode(
 }
 
 struct MemoryReplicaData {
+    explicit MemoryReplicaData(std::unique_ptr<AllocatedBuffer> b)
+        : buffer(std::move(b)) {}
+    MemoryReplicaData() = default;
+    MemoryReplicaData(MemoryReplicaData&&) noexcept = default;
+    MemoryReplicaData& operator=(MemoryReplicaData&& other) noexcept {
+        MemoryReplicaData old(std::move(*this));
+        buffer = std::move(other.buffer);
+        retirement = std::move(other.retirement);
+        return *this;
+    }
+    ~MemoryReplicaData() {
+        if (buffer && retirement) retirement(std::move(buffer));
+    }
     std::unique_ptr<AllocatedBuffer> buffer;
+    std::function<void(std::unique_ptr<AllocatedBuffer>)> retirement;
 };
 
 struct NoFReplicaData {

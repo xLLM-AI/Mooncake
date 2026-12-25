@@ -1163,6 +1163,8 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchRemove(
 tl::expected<void, ErrorCode> WrappedMasterService::MountSegment(
     const Segment& segment, const UUID& client_id) {
     if (!IsServing()) return kUnavailable;
+    if (enable_ha_rebuild_ && !segment.rebuild_endpoint)
+        return tl::make_unexpected(ErrorCode::INVALID_VERSION);
     TestFailPoint::Wait("rpc_mount_segment_before_service");
     return execute_rpc(
         "MountSegment",
@@ -1198,6 +1200,10 @@ tl::expected<void, ErrorCode> WrappedMasterService::MountNoFSegment(
 
 tl::expected<void, ErrorCode> WrappedMasterService::ReMountSegment(
     const std::vector<Segment>& segments, const UUID& client_id) {
+    if (enable_ha_rebuild_ &&
+        std::any_of(segments.begin(), segments.end(),
+                    [](const auto& s) { return !s.rebuild_endpoint; }))
+        return tl::make_unexpected(ErrorCode::INVALID_VERSION);
     return execute_rpc(
         "ReMountSegment",
         [&] { return master_service_.ReMountSegment(segments, client_id); },
@@ -1209,24 +1215,22 @@ tl::expected<void, ErrorCode> WrappedMasterService::ReMountSegment(
         [] { MasterMetricManager::instance().inc_remount_segment_failures(); });
 }
 
-std::vector<tl::expected<KeyReplicaEntry, ErrorCode>>
-WrappedMasterService::BatchGetCommittedRebuildEntries(
-    const std::vector<std::string>& keys, const std::string& tenant_id) {
-    if (!IsServing()) return {keys.size(), kUnavailable};
-    std::vector<tl::expected<KeyReplicaEntry, ErrorCode>> results;
-    results.reserve(keys.size());
-    for (const auto& key : keys)
-        results.emplace_back(
-            master_service_.GetCommittedRebuildEntry(key, tenant_id));
-    return results;
-}
-
 tl::expected<void, ErrorCode> WrappedMasterService::RebuildMetadata(
     const std::vector<KeyReplicaEntry>& entries, const UUID& client_id,
     ViewVersionId view_version) {
     if (!IsCurrentView(view_version)) {
         MasterMetricManager::instance().inc_rebuild_stale_epoch_requests();
         return tl::make_unexpected(ErrorCode::INVALID_VERSION);
+    }
+    std::unique_lock lock(rebuild_mu_, std::defer_lock);
+    if (enable_ha_rebuild_) {
+        lock.lock();
+        if (IsServing() || rebuild_done_clients_.contains(client_id) ||
+            rebuild_done_before_lock_.contains(client_id) ||
+            (rebuild_window_locked_ &&
+             !rebuild_expected_clients_.contains(client_id)))
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     return execute_rpc(
         "RebuildMetadata",
@@ -2442,7 +2446,6 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::MountNoFSegment,
         &WrappedMasterService::ReMountSegment,
         &WrappedMasterService::RebuildMetadata,
-        &WrappedMasterService::BatchGetCommittedRebuildEntries,
         &WrappedMasterService::SignalRebuildComplete,
         &WrappedMasterService::ReMountNoFSegment,
         &WrappedMasterService::UnmountSegment,

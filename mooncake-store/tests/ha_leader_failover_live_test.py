@@ -132,7 +132,7 @@ try:
                 return (i, h)
         return None
 
-    initial, initial_health = wait(ready_leader, 30, "initial leader")
+    initial, initial_health = wait(ready_leader, 60, "initial leader")
     (root / "initial-health.json").write_text(json.dumps(initial_health, indent=2))
     client = start(
         "client",
@@ -153,6 +153,7 @@ try:
     check("READY_FOR_KILL" in text("client"), text("client")[-6000:])
     if a.npu_device >= 0:
         check("REAL_NPU_HBM" in text("client"), "NPU HBM not allocated")
+    failed_at = time.monotonic()
     masters[initial][0].kill()
     masters[initial][0].wait()
     survivor = 1 - initial
@@ -160,6 +161,8 @@ try:
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         h = health(masters[survivor][2])
+        if h.get("service_ready"):
+            check(time.monotonic() - failed_at >= 25, "early failover admission")
         if h.get("leader_address") == "127.0.0.1:%d" % masters[survivor][
             1
         ] and not h.get("service_ready"):
