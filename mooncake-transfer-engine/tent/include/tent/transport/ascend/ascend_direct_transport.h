@@ -99,6 +99,8 @@ class AscendDirectTransport : public Transport {
         std::string remote;
         bool counted = false;
         bool local_copy = false;
+        bool polling = false;
+        int64_t last_poll_ns = 0;
     };
 
     Status initEngines();

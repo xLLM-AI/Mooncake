@@ -12,7 +12,11 @@ file(GLOB TENT_METRICS_SOURCES "*.cpp")
 # process-wide singleton. PIC is already on for the whole tent tree
 # (tent/CMakeLists.txt sets CMAKE_POSITION_INDEPENDENT_CODE ON), so the
 # tent_common OBJECT dependency links cleanly into the shared object.
-add_library(tent_metrics SHARED ${TENT_METRICS_SOURCES})
+if(MOONCAKE_BUILD_STATIC)
+  add_library(tent_metrics STATIC ${TENT_METRICS_SOURCES})
+else()
+  add_library(tent_metrics SHARED ${TENT_METRICS_SOURCES})
+endif()
 # Installed libtent_metrics.so sits next to libasio.so / libtent_common.so in
 # lib/, so $ORIGIN resolves its sibling dependencies at runtime regardless of
 # install prefix. Do NOT set BUILD_WITH_INSTALL_RPATH here: that would replace

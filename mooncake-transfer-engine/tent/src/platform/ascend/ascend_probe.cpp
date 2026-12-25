@@ -192,10 +192,12 @@ const std::vector<RangeLocation> AscendPlatform::getLocation(
         entries.push_back(
             {(uint64_t)start, len, "npu:" + std::to_string(device_id)});
         return entries;
-    } else if (attributes.location.type == ACL_MEM_LOCATION_TYPE_HOST) {
-        entries.push_back({(uint64_t)start, len, "cpu:0"});
-        return entries;
     }
+    // Non-device memory (ACL host or generic mmap/shm host memory): return
+    // cpu:0 directly instead of probing 4KB pages with numa_move_pages, which
+    // overflows/fails on >10GB segments and falls back to wildcard "*".
+    entries.push_back({(uint64_t)start, len, "cpu:0"});
+    return entries;
 
     // start and end address may not be page aligned.
     uintptr_t aligned_start = alignPage((uintptr_t)start);

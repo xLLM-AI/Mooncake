@@ -213,6 +213,7 @@ void HixlEngine::finalize() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!vendor_) {
         addr_to_handle_.clear();
+        active_reqs_.clear();
         remotes_.clear();
         initialized_ = false;
         return;
@@ -220,6 +221,7 @@ void HixlEngine::finalize() {
     ContextGuard guard(context_);
     // AutoConnect leaves sessions up on the success path. HIXL requires
     // those sessions to be gone before DeregisterMem / Finalize.
+    active_reqs_.clear();
     DisconnectRemotes(*vendor_, remotes_);
     for (auto& [addr, handle] : addr_to_handle_) {
         (void)addr;
@@ -302,10 +304,12 @@ Status HixlEngine::transferAsync(const std::string& remote, bool write,
     auto status = vendor_->TransferAsync(remote, write, descs, req);
     if (status != kHixlOk) {
         LOG(ERROR) << "TransferAsync failed to " << remote
+                   << ", write=" << write << ", descs=" << descs.size()
                    << ", status: " << status
                    << ", errmsg: " << aclGetRecentErrMsg();
         return Status::InternalError("TransferAsync failed" LOC_MARK);
     }
+    active_reqs_[req] = remote;
     if (std::find(remotes_.begin(), remotes_.end(), remote) == remotes_.end()) {
         remotes_.push_back(remote);
     }
@@ -318,6 +322,13 @@ Status HixlEngine::getTransferStatus(void* req, HixlXferState& status) {
         status = HixlXferState::Failed;
         return Status::InternalError("HIXL engine is not initialized" LOC_MARK);
     }
+    auto it = active_reqs_.find(req);
+    if (it == active_reqs_.end()) {
+        // Request was already completed, failed, or invalidated by Disconnect.
+        // Never pass a freed/stale TransferReq back into HIXL.
+        status = HixlXferState::Failed;
+        return Status::OK();
+    }
     ContextGuard guard(context_);
     if (!guard.ok()) {
         status = HixlXferState::Failed;
@@ -325,8 +336,21 @@ Status HixlEngine::getTransferStatus(void* req, HixlXferState& status) {
     }
     auto err = vendor_->GetTransferStatus(req, status);
     if (err != kHixlOk) {
+        LOG(ERROR) << "GetTransferStatus failed for remote=" << it->second
+                   << ", req=" << req << ", err=" << err
+                   << ", errmsg: " << aclGetRecentErrMsg();
+        active_reqs_.erase(it);
         status = HixlXferState::Failed;
         return Status::InternalError("GetTransferStatus failed" LOC_MARK);
+    }
+    if (status != HixlXferState::Waiting) {
+        if (status == HixlXferState::Timeout ||
+            status == HixlXferState::Failed) {
+            LOG(WARNING) << "HIXL transfer ended with state="
+                         << static_cast<int>(status)
+                         << ", remote=" << it->second << ", req=" << req;
+        }
+        active_reqs_.erase(it);
     }
     return Status::OK();
 }
@@ -337,6 +361,18 @@ Status HixlEngine::disconnectOnTimeout(const std::string& remote,
     if (!vendor_) {
         return Status::OK();
     }
+    size_t invalidated = 0;
+    for (auto it = active_reqs_.begin(); it != active_reqs_.end();) {
+        if (it->second == remote) {
+            it = active_reqs_.erase(it);
+            ++invalidated;
+        } else {
+            ++it;
+        }
+    }
+    LOG(WARNING) << "HixlEngine disconnectOnTimeout remote=" << remote
+                 << " device_id=" << device_id_
+                 << " invalidated_reqs=" << invalidated;
     ContextGuard guard(context_);
     if (!guard.ok()) {
         return Status::InternalError("Set ACL context failed" LOC_MARK);

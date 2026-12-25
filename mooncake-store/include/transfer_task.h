@@ -697,7 +697,12 @@ class TransferSubmitter {
     [[nodiscard]] bool usesOwnedStoreTransfers() const;
     [[nodiscard]] bool usesOwnedStoreBuffers() const;
     bool enableClassicRdmaHostBufferStaging();
+    struct StoreBufferWaitState {
+        std::mutex mutex;
+        std::condition_variable cv;
+    };
     static size_t storeStagingCapacityBytes();
+    static size_t storeStagingChunkBytes(size_t capacity);
     [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
 
     /**
@@ -721,9 +726,10 @@ class TransferSubmitter {
     // the lifetime of the TransferSubmitter, so we avoid calling
     // engine_.getLocalIpAndPort() (which allocates a string) on every transfer.
     const std::string local_endpoint_;
-    std::mutex store_buffer_mutex_;
+    std::shared_ptr<StoreBufferWaitState> store_buffer_wait_ =
+        std::make_shared<StoreBufferWaitState>();
     std::shared_ptr<ClientBufferAllocator> store_buffer_allocator_;
-    // Requires store_buffer_mutex_.
+    // Requires store_buffer_wait_->mutex.
     bool initializeStoreBufferAllocatorLocked(size_t capacity);
     bool store_buffer_registration_failed_ = false;
     std::atomic<bool> rdma_host_buffer_staging_{false};

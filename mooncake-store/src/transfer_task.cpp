@@ -911,13 +911,25 @@ void MemcpyWorkerPool::workerThread() {
 // are published to the transport, including on partial submission.
 class StoreTransferBuffer {
    public:
-    explicit StoreTransferBuffer(BufferHandle buffer)
-        : buffer_(std::move(buffer)) {}
+    using WaitState = TransferSubmitter::StoreBufferWaitState;
+
+    explicit StoreTransferBuffer(BufferHandle buffer,
+                                 std::shared_ptr<WaitState> wait_state = {})
+        : buffer_(std::move(buffer)), wait_state_(std::move(wait_state)) {}
+
+    ~StoreTransferBuffer() {
+        buffer_.reset();
+        if (wait_state_) {
+            std::lock_guard lock(wait_state_->mutex);
+            wait_state_->cv.notify_all();
+        }
+    }
 
     bool Prepare(std::vector<TransferRequest>& requests) {
+        if (!buffer_) return false;
         auto accelerator =
             device::GetAcceleratorRegistry().RuntimeAccelerators();
-        auto* next = static_cast<char*>(buffer_.ptr());
+        auto* next = static_cast<char*>(buffer_->ptr());
         for (auto& request : requests) {
             if (request.length == 0) continue;
             if (request.opcode == TransferRequest::WRITE) {
@@ -957,7 +969,8 @@ class StoreTransferBuffer {
     }
 
    private:
-    BufferHandle buffer_;
+    std::optional<BufferHandle> buffer_;
+    std::shared_ptr<WaitState> wait_state_;
     std::vector<MemcpyOperation> reads_;
 };
 
@@ -1076,6 +1089,7 @@ void TransferEngineOperationState::check_task_status() {
                 // This transfer is done successfully
                 break;
             case TransferStatusEnum::FAILED:
+            case TransferStatusEnum::TIMEOUT:
             case TransferStatusEnum::CANCELED:
             case TransferStatusEnum::INVALID:
 #ifndef USE_ASCEND_DIRECT
@@ -1232,6 +1246,8 @@ void TransferEngineOperationState::wait_for_completion() {
         // Continue polling
         VLOG(1) << "Transfer engine operation still pending for batch "
                 << batch_id_;
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
 }
 
@@ -1955,8 +1971,17 @@ std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperations(
 
 size_t TransferSubmitter::storeStagingCapacityBytes() {
     return static_cast<size_t>(std::min(
-               2048, GetPositiveEnvOrDefault("MC_STORE_STAGING_MB", 256))) *
+               8192, GetPositiveEnvOrDefault("MC_STORE_STAGING_MB", 256))) *
            1024 * 1024;
+}
+
+size_t TransferSubmitter::storeStagingChunkBytes(size_t capacity) {
+    if (capacity == 0) return 0;
+    const size_t configured =
+        static_cast<size_t>(std::min(
+            8192, GetPositiveEnvOrDefault("MC_STORE_STAGING_CHUNK_MB", 512))) *
+        1024 * 1024;
+    return std::min(capacity, configured);
 }
 
 bool TransferSubmitter::usesOwnedStoreTransfers() const {
@@ -1966,7 +1991,7 @@ bool TransferSubmitter::usesOwnedStoreTransfers() const {
 
 bool TransferSubmitter::enableClassicRdmaHostBufferStaging() {
     if (tent_engine_ || !engine_.getTransport("rdma")) return false;
-    std::lock_guard lock(store_buffer_mutex_);
+    std::lock_guard lock(store_buffer_wait_->mutex);
     if (rdma_host_buffer_staging_.load(std::memory_order_relaxed)) return true;
     const size_t capacity = storeStagingCapacityBytes();
     const auto start = std::chrono::steady_clock::now();
@@ -2034,8 +2059,12 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         }
         if (bytes == 0) return std::nullopt;
         std::optional<BufferHandle> handle;
+        const auto wait_start = std::chrono::steady_clock::now();
+        const auto wait_deadline =
+            std::min(deadline, wait_start + std::chrono::seconds(10));
+        size_t pool_capacity = 0;
         {
-            std::lock_guard lock(store_buffer_mutex_);
+            std::unique_lock lock(store_buffer_wait_->mutex);
             if (std::chrono::steady_clock::now() >= deadline)
                 return std::nullopt;
             if (!store_buffer_allocator_) {
@@ -2050,16 +2079,39 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
                 if (std::chrono::steady_clock::now() >= deadline)
                     return std::nullopt;
             }
-            handle = store_buffer_allocator_->allocate(bytes);
+            pool_capacity = store_buffer_allocator_->size();
+            if (bytes <= pool_capacity) {
+                while (!(handle = store_buffer_allocator_->allocate(bytes))) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= wait_deadline) break;
+                    const auto wake_at = std::min(
+                        wait_deadline, now + std::chrono::milliseconds(50));
+                    store_buffer_wait_->cv.wait_until(lock, wake_at);
+                }
+            }
         }
+        const auto waited_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - wait_start)
+                .count();
         if (!handle) {
             LOG(WARNING) << "PREFILL_DIAG event=store_staging_exhausted"
                          << " requested_bytes=" << bytes
-                         << " capacity_bytes=" << storeStagingCapacityBytes()
+                         << " capacity_bytes="
+                         << (pool_capacity ? pool_capacity
+                                           : storeStagingCapacityBytes())
+                         << " waited_ms=" << waited_ms
                          << " tasks=" << batch_size;
             return std::nullopt;
         }
-        buffer = std::make_shared<StoreTransferBuffer>(std::move(*handle));
+        LOG_IF(INFO, waited_ms >= 5)
+            << "PREFILL_DIAG event=store_staging_waited"
+            << " requested_bytes=" << bytes
+            << " capacity_bytes=" << pool_capacity
+            << " waited_ms=" << waited_ms
+            << " tasks=" << batch_size;
+        buffer = std::make_shared<StoreTransferBuffer>(std::move(*handle),
+                                                       store_buffer_wait_);
         if (!buffer->Prepare(requests) ||
             std::chrono::steady_clock::now() >= deadline)
             return std::nullopt;

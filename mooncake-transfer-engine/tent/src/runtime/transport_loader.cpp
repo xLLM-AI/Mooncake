@@ -78,7 +78,12 @@ namespace mooncake {
 namespace tent {
 
 Status TransferEngineImpl::loadTransports() {
-    if (conf_->get("transports/tcp/enable", true))
+#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT)
+    constexpr bool kDefaultEnableTcp = false;
+#else
+    constexpr bool kDefaultEnableTcp = true;
+#endif
+    if (conf_->get("transports/tcp/enable", kDefaultEnableTcp))
         transport_list_[TCP] = std::make_shared<TcpTransport>();
 
     if (hp_tcp_transport_config_.enabled)
@@ -91,7 +96,12 @@ Status TransferEngineImpl::loadTransports() {
         transport_list_[SHM] = std::make_shared<ShmTransport>();
 
 #ifdef USE_RDMA
-    if (conf_->get("transports/rdma/enable", true) &&
+#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT)
+    constexpr bool kDefaultEnableRdma = false;
+#else
+    constexpr bool kDefaultEnableRdma = true;
+#endif
+    if (conf_->get("transports/rdma/enable", kDefaultEnableRdma) &&
         topology_->getNicCount(Topology::NIC_RDMA)) {
         transport_list_[RDMA] = std::make_shared<RdmaTransport>();
     }
