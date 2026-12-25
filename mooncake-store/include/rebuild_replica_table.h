@@ -1,228 +1,172 @@
 #pragma once
 
-#include <algorithm>
+#include <deque>
 #include <limits>
 #include <map>
 #include <set>
-#include <utility>
-#include <ylt/util/tl/expected.hpp>
-
-#include "rebuild_types.h"
+#include "rebuild_stream.h"
 
 namespace mooncake {
 
+// Caller serializes Apply, Snapshot, and BeginEpoch with the mount lifecycle.
 class RebuildReplicaTable {
    public:
-    explicit RebuildReplicaTable(size_t fence_limit = 1 << 20,
-                                 size_t key_byte_limit = 128 * 1024 * 1024)
-        : fence_limit_(fence_limit), key_byte_limit_(key_byte_limit) {}
-
-    struct FenceUsage {
-        size_t keys, bytes, ranges, key_limit, byte_limit, range_limit;
-        bool near_limit() const {
-            const auto near = [](size_t used, size_t limit) {
-                return limit && used >= limit - limit / 5;
-            };
-            return near(keys, key_limit) || near(bytes, byte_limit) ||
-                   near(ranges, range_limit);
-        }
-    };
-    FenceUsage GetFenceUsage() const {
-        return {key_versions_.size(), key_version_bytes_, ranges_.size(),
-                fence_limit_,         key_byte_limit_,    fence_limit_};
+    void BeginEpoch(int64_t epoch, UUID owner) {
+        if (epoch <= epoch_ || owner == UUID{}) return;
+        epoch_ = epoch;
+        owner_ = owner;
+        last_ = 0;
+        retired_.clear();
     }
 
-    // Stale records are harmless no-ops; exhausted tracking must NOT be ACKed.
-    tl::expected<bool, ErrorCode> Record(const KeyReplicaEntry& entry,
-                                         const Replica::Descriptor& replica) {
-        if (!replica.is_memory_replica()) return false;
-        const auto& buffer = RebuildBuffer(replica);
-        const uint64_t address = buffer.buffer_address_;
-        const uint64_t extent = buffer.allocationExtent();
-        if (extent < buffer.size_ || extent == 0 ||
-            extent > std::numeric_limits<uint64_t>::max() - address)
-            return false;
-        const uint64_t end = address + extent;
-        const auto identity = IdentityFor(entry);
-        const auto version = GetRebuildVersion(entry);
-        auto key_version = key_versions_.find(identity);
-        if (key_version != key_versions_.end() && key_version->second > version)
-            return false;
-        if (const auto* found =
-                FindReplica(addresses_, identity, replica, version, false);
-            found && found->observed_epoch.value_or(version.first) >
-                         entry.observed_epoch.value_or(version.first))
-            return false;
-        auto previous = key_addresses_.find(identity);
-        auto first = ranges_.upper_bound(address);
-        if (first != ranges_.begin() && std::prev(first)->second.end > address)
-            --first;
-        size_t range_count = ranges_.size() + 1;
-        for (auto current = first;
-             current != ranges_.end() && current->first < end; ++current) {
-            if (current->second.version > version) return false;
-            // An equal-version tombstone is not a live allocation. Do not
-            // resurrect a quarantined/retired copy on a delayed exact retry.
-            if (current->second.version == version &&
-                !addresses_.contains(address))
-                return false;
-            --range_count;
-            range_count += current->first < address;
-            range_count += current->second.end > end;
+    template <typename Owns>
+    RebuildAck Apply(const RebuildBatch& batch, Owns owns) {
+        RebuildAck ack{epoch_, owner_, last_};
+        if (!epoch_ || batch.epoch != epoch_ || batch.owner != owner_ ||
+            !batch.sequence) {
+            ack.status = ErrorCode::INVALID_VERSION;
+            return ack;
         }
-        const auto key_bytes = identity.first.size() + identity.second.size();
-        if (range_count > fence_limit_ ||
-            (key_version == key_versions_.end() &&
-             (key_versions_.size() >= fence_limit_ ||
-              key_bytes > key_byte_limit_ - key_version_bytes_)))
-            return tl::make_unexpected(ErrorCode::REBUILD_FENCE_EXHAUSTED);
-        if (key_version != key_versions_.end() &&
-            key_version->second < version && previous != key_addresses_.end()) {
-            for (const auto old_address : previous->second)
-                addresses_.erase(old_address);
-            key_addresses_.erase(previous);
+        if (batch.sequence <= last_) return ack;
+        if (batch.sequence != last_ + 1) {
+            ack.status = ErrorCode::INVALID_VERSION;
+            return ack;
         }
-        auto occupant = addresses_.lower_bound(
-            first == ranges_.end() ? address : std::min(address, first->first));
-        while (occupant != addresses_.end() && occupant->first < end)
-            occupant = EraseOwnership(occupant);
-        TrimRanges(first, address, end);
-        ranges_[address] = Range{end, version};
-        if (key_version == key_versions_.end()) key_version_bytes_ += key_bytes;
-        key_versions_[identity] = version;
-        auto stored = entry;
-        stored.tenant_id = identity.first;
-        stored.replicas = {replica};
-        stored.version = version;
-        key_addresses_[identity].insert(address);
-        addresses_[address] = std::move(stored);
-        return true;
+        if (batch.entries.empty()) {
+            ack.status = ErrorCode::INVALID_PARAMS;
+            return ack;
+        }
+
+        // Roll back just the touched entries, never copy the whole table.
+        std::vector<uint64_t> inserted;
+        std::set<uint64_t> removals;
+        for (const auto& entry : batch.entries) {
+            // Unmount has already forgotten every row for this incarnation.
+            // Delayed messages may share a batch with a still active mount.
+            if (!retired_.empty() && entry.replicas.size() == 1 &&
+                entry.replicas.front().is_memory_replica()) {
+                const auto& id =
+                    RebuildBuffer(entry.replicas.front()).segment_id_;
+                if (id && std::find(retired_.begin(), retired_.end(), *id) !=
+                              retired_.end())
+                    continue;
+            }
+            if (entry.replicas.size() != 1 ||
+                !entry.replicas.front().is_memory_replica() ||
+                !owns(entry.replicas.front()) ||
+                !(batch.invalidate
+                      ? Matches(entry) &&
+                            removals
+                                .insert(RebuildBuffer(entry.replicas.front())
+                                            .buffer_address_)
+                                .second
+                      : Insert(entry))) {
+                for (auto address : inserted) Remove(addresses_.find(address));
+                ack.status = ErrorCode::INVALID_PARAMS;
+                return ack;
+            }
+            if (!batch.invalidate)
+                inserted.push_back(
+                    RebuildBuffer(entry.replicas.front()).buffer_address_);
+        }
+        for (auto address : removals) Remove(addresses_.find(address));
+        ack.applied = ++last_;
+        return ack;
     }
 
     std::vector<KeyReplicaEntry> Snapshot() const {
-        std::vector<KeyReplicaEntry> result;
-        result.reserve(addresses_.size());
-        for (const auto& [address, entry] : addresses_)
-            result.emplace_back(entry);
-        return result;
+        std::vector<KeyReplicaEntry> entries;
+        entries.reserve(addresses_.size());
+        for (const auto& [_, entry] : addresses_) entries.push_back(entry);
+        return entries;
     }
 
-    // Remove only the rejected snapshot version, never a concurrent
-    // replacement. Keep address/key version fences so delayed UPSERTs cannot
-    // resurrect it.
     void ForgetSnapshotEntry(const KeyReplicaEntry& entry) {
-        const auto identity = IdentityFor(entry);
         for (const auto& replica : entry.replicas) {
             if (!replica.is_memory_replica()) continue;
-            if (FindReplica(addresses_, identity, replica, entry.version))
-                EraseOwnership(
-                    addresses_.find(RebuildBuffer(replica).buffer_address_));
+            auto copy = entry;
+            copy.replicas = {replica};
+            if (Matches(copy))
+                Remove(addresses_.find(RebuildBuffer(replica).buffer_address_));
         }
     }
 
-    // Ownership and visibility are separate: an old allocation may already
-    // have been imported into the current master (e.g. by a standby snapshot).
-    bool NeedsReplay(const KeyReplicaEntry& entry,
-                     const Replica::Descriptor& replica, int64_t epoch) const {
-        const auto* found = FindReplica(addresses_, IdentityFor(entry), replica,
-                                        GetRebuildVersion(entry));
-        return found &&
-               found->observed_epoch.value_or(found->version.first) < epoch;
-    }
-
-    void MarkReplayed(const KeyReplicaEntry& entry, int64_t epoch) {
-        const auto identity = IdentityFor(entry);
-        const auto version = GetRebuildVersion(entry);
-        for (const auto& replica : entry.replicas) {
-            if (auto* found =
-                    FindReplica(addresses_, identity, replica, version))
-                found->observed_epoch = std::max(
-                    epoch,
-                    found->observed_epoch.value_or(found->version.first));
-        }
-    }
-
-    // Only a retired segment's address fences can be removed independently.
-    // Key fences can cover delayed records on OTHER live segments, including
-    // addresses never observed here. Clear those only after the last segment
-    // retires, not merely when key_addresses_ becomes empty.
-    void ForgetRegion(uint64_t base, uint64_t size,
-                      bool all_segments_retired = false) {
-        if (all_segments_retired) {
-            key_addresses_.clear();
+    void ForgetRegion(const UUID& id, uint64_t base, uint64_t size, bool last) {
+        // Bound mount history. Older unknown incarnations fail closed.
+        if (retired_.size() == 128) retired_.pop_front();
+        retired_.push_back(id);
+        if (last) {
             addresses_.clear();
-            ranges_.clear();
-            key_versions_.clear();
-            key_version_bytes_ = 0;
+            key_addresses_.clear();
             return;
         }
-        if (size == 0 || size > std::numeric_limits<uint64_t>::max() - base)
-            return;
-        const auto end = base + size;
-        auto address = addresses_.lower_bound(base);
-        while (address != addresses_.end() && address->first < end)
-            address = EraseOwnership(address);
-        auto range = ranges_.upper_bound(base);
-        if (range != ranges_.begin() && std::prev(range)->second.end > base)
-            --range;
-        TrimRanges(range, base, end);
+        auto it = addresses_.lower_bound(base);
+        while (it != addresses_.end() && it->first - base < size) Remove(it++);
     }
 
    private:
     using Identity = std::pair<std::string, std::string>;
-    struct Range {
-        uint64_t end;
-        RebuildVersion version;
-    };
-    using AddressIndex = std::map<uint64_t, KeyReplicaEntry>;
-    using RangeIndex = std::map<uint64_t, Range>;
-    static Identity IdentityFor(const KeyReplicaEntry& entry) {
-        return {entry.tenant_id.empty() ? "default" : entry.tenant_id,
-                entry.key};
-    }
-    // Coalescing compares write tokens; confirmation/quarantine also match IDs.
-    static auto FindReplica(auto& entries, const Identity& identity,
-                            const Replica::Descriptor& replica,
-                            RebuildVersion version, bool match_id = true)
-        -> decltype(&entries.begin()->second) {
-        auto found = entries.find(RebuildBuffer(replica).buffer_address_);
-        return found != entries.end() &&
-                       found->second.tenant_id == identity.first &&
-                       found->second.key == identity.second &&
-                       found->second.version == version &&
-                       (!match_id ||
-                        found->second.replicas.front().id == replica.id)
-                   ? &found->second
-                   : nullptr;
-    }
-    AddressIndex::iterator EraseOwnership(AddressIndex::iterator address) {
-        auto object = key_addresses_.find(IdentityFor(address->second));
-        if (object != key_addresses_.end()) {
-            object->second.erase(address->first);
-            if (object->second.empty()) key_addresses_.erase(object);
+    using Index = std::map<uint64_t, KeyReplicaEntry>;
+
+    bool Insert(const KeyReplicaEntry& entry) {
+        const auto& replica = entry.replicas.front();
+        const auto& buffer = RebuildBuffer(replica);
+        const auto base = buffer.buffer_address_;
+        const auto size = buffer.allocationExtent();
+        if (!entry.size || entry.size != buffer.size_ || size < entry.size ||
+            !buffer.segment_id_ || *buffer.segment_id_ == UUID{} || !base ||
+            entry.version.first <= 0 ||
+            replica.status != ReplicaStatus::COMPLETE ||
+            size > std::numeric_limits<uint64_t>::max() - base)
+            return false;
+        auto next = addresses_.lower_bound(base);
+        if (next != addresses_.end() && next->first < base + size) return false;
+        if (next != addresses_.begin()) {
+            const auto& [start, prior] = *std::prev(next);
+            if (RebuildBuffer(prior.replicas.front()).allocationExtent() >
+                base - start)
+                return false;
         }
-        return addresses_.erase(address);
+        auto& locations = key_addresses_[{entry.tenant_id, entry.key}];
+        if (!locations.empty() &&
+            addresses_.at(*locations.begin()).version != entry.version)
+            return false;
+        locations.insert(base);
+        addresses_.emplace_hint(next, base, entry);
+        return true;
     }
-    void TrimRanges(RangeIndex::iterator range, uint64_t base, uint64_t end) {
-        while (range != ranges_.end() && range->first < end) {
-            const auto start = range->first;
-            const auto saved = range->second;
-            range = ranges_.erase(range);
-            if (start < base)
-                ranges_.emplace(start, Range{base, saved.version});
-            if (saved.end > end)
-                ranges_.emplace(end, Range{saved.end, saved.version});
-        }
+
+    void Remove(Index::iterator it) {
+        const auto& entry = it->second;
+        auto key = key_addresses_.find({entry.tenant_id, entry.key});
+        key->second.erase(it->first);
+        if (key->second.empty()) key_addresses_.erase(key);
+        addresses_.erase(it);
     }
-    // Live entries live only in addresses_; the key index stores addresses, not
-    // copies.
+
+    bool Matches(const KeyReplicaEntry& entry) {
+        const auto& replica = entry.replicas.front();
+        const auto& buffer = RebuildBuffer(replica);
+        auto it = addresses_.find(buffer.buffer_address_);
+        if (it == addresses_.end()) return false;
+        const auto& current = it->second;
+        const auto& recorded = current.replicas.front();
+        const auto& prior = RebuildBuffer(recorded);
+        if (entry.tenant_id != current.tenant_id || entry.key != current.key ||
+            entry.version != current.version || replica.id != recorded.id ||
+            prior.segment_id_ != buffer.segment_id_ ||
+            prior.allocationExtent() != buffer.allocationExtent())
+            return false;
+        return entry.size == current.size && prior.size_ == buffer.size_ &&
+               prior.allocationEpoch() == buffer.allocationEpoch();
+    }
+
+    std::deque<UUID> retired_;
+    int64_t epoch_{};
+    UUID owner_{};
+    uint64_t last_{};
     std::map<Identity, std::set<uint64_t>> key_addresses_;
-    AddressIndex addresses_;
-    RangeIndex ranges_;
-    std::map<Identity, RebuildVersion> key_versions_;
-    size_t fence_limit_;
-    size_t key_byte_limit_;
-    size_t key_version_bytes_{0};
+    Index addresses_;
 };
 
 }  // namespace mooncake

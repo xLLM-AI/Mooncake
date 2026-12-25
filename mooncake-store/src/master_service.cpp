@@ -621,6 +621,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
               return std::make_unique<OrderedOpLogWriter>(
                   std::move(writer_config), std::move(write_batch));
           }) {
+    dispatch_ = std::make_unique<RebuildDispatch>(allocation_epoch_);
     if (default_kv_soft_pin_ttl_ > max_kv_soft_pin_ttl_) {
         LOG(ERROR) << "Invalid soft-pin TTL configuration: default="
                    << default_kv_soft_pin_ttl_
@@ -1028,6 +1029,8 @@ void MasterService::InitDfsAllocatorFromEnvironment(
 }
 
 MasterService::~MasterService() {
+    // Destruction of the primary is not logical eviction.
+    dispatch_->Stop();
     // Stop and join the threads
     eviction_running_ = false;
     client_monitor_running_ = false;
@@ -1140,6 +1143,11 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
     // Reserve capacity separately; assign log order before another lifecycle
     // transition can retire or replace the state installed by this operation.
     std::unique_lock<std::mutex> lifecycle_lock(segment_lifecycle_mutex_);
+    if (segment.rebuild_endpoint) {
+        if (enable_oplog_ || !dispatch_->Attach(segment, client_id))
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        ordered_rebuild_ = true;
+    }
     // Reject writer backpressure before installing a segment. Otherwise the
     // primary can report success for a mount that standby replay never sees.
     std::optional<OrderedOpLogWriter::Reservation> reservation;
@@ -1271,6 +1279,12 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     // Reserve capacity separately; assign log order before another lifecycle
     // transition can retire or replace the state installed by this operation.
     std::unique_lock<std::mutex> lifecycle_lock(segment_lifecycle_mutex_);
+    for (const auto& segment : segments)
+        if (segment.rebuild_endpoint) {
+            if (enable_oplog_ || !dispatch_->Attach(segment, client_id))
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            ordered_rebuild_ = true;
+        }
     // A remount can contain several segments. Admit the complete event group
     // before rebinding any of them, rather than silently logging only a prefix.
     std::optional<OrderedOpLogWriter::Reservation> reservation;
@@ -1896,6 +1910,7 @@ auto MasterService::RebuildMetadata(const std::vector<KeyReplicaEntry>& entries,
         }
         auto& metadata = accessor.Get();
         metadata.rebuild_version = incoming;
+        if (ordered_rebuild_) TrackRebuild(oid, metadata, true);
         SyncCacheTotalAccounting(metadata);
         if (changed) PublishKvStored(oid.user_key, metadata, oid.tenant_id);
         if (enable_oplog_ && ordered_oplog_writer_) {
@@ -1920,7 +1935,26 @@ MasterService::GetCommittedRebuildEntry(const std::string& key,
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     if (accessor.InProcessing())
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    const auto& metadata = accessor.Get();
+    return DescribeRebuild(identity, accessor.Get());
+}
+
+void MasterService::TrackRebuild(const ObjectIdentity& identity,
+                                 ObjectMetadata& metadata, bool replay) {
+    auto entry = DescribeRebuild(identity, metadata);
+    if (entry.replicas.empty()) return;
+    metadata.rebuild_version = entry.version;
+    metadata.VisitReplicas(
+        &Replica::fn_is_memory_replica, [&](Replica& replica) {
+            if (!replica.is_completed()) return;
+            auto& data = std::get<MemoryReplicaData>(replica.data_);
+            if (replay && data.retirement) return;
+            entry.replicas = {replica.get_descriptor()};
+            dispatch_->Commit(data, entry, replay);
+        });
+}
+
+KeyReplicaEntry MasterService::DescribeRebuild(const ObjectIdentity& identity,
+                                               const ObjectMetadata& metadata) {
     KeyReplicaEntry entry;
     entry.key = identity.user_key;
     entry.tenant_id = identity.tenant_id.value();
@@ -5684,6 +5718,10 @@ auto MasterService::InsertMetadata(
         }
     }
 
+    if (ordered_rebuild_)
+        for (auto& r : replicas)
+            if (r.is_memory_replica())
+                dispatch_->Grant(std::get<MemoryReplicaData>(r.data_));
     accessor.Publish(client_id, now, value_length, std::move(replicas),
                      std::move(committed_soft_pin_timeout),
                      config.with_hard_pin, config.data_type, group_id,
@@ -5963,6 +6001,10 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
             accessor.Erase();
         }
 
+        if (ordered_rebuild_ &&
+            dispatch_->Pending({object_id.tenant_id.value(), key}))
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         return AllocateAndInsertMetadata(
             accessor, client_id, slice_length, config, plan->writer_host_id,
             plan->group_id, plan->residency_affinity_id, now,
@@ -6145,6 +6187,8 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         accessor.InProcessing()) {
         accessor.EraseFromProcessing();
     }
+    if (ordered_rebuild_ && advanced_primary_write && !accessor.InProcessing())
+        TrackRebuild(object_id, metadata, false);
 
     SyncCacheTotalAccounting(metadata);
     // TODO: add inc_nof_cache_nums() (ranhaojia)
@@ -6490,6 +6534,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     const std::string& residency_affinity_id = plan->residency_affinity_id;
     const ResolvedSoftPinRequest& soft_pin_request = plan->soft_pin_request;
 
+    bool wait_for_invalidation = false;
+    const RebuildDispatch::Key rebuild_key{object_id.tenant_id.value(), key};
     ReplicateConfig allocation_config = config;
     std::string allocation_group_id = group_id;
     std::string allocation_session_id;
@@ -6550,6 +6596,20 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 return tl::make_unexpected(cleaned.error());
             }
 
+            if (ordered_rebuild_) {
+                if (accessor.IsPublished())
+                    accessor.Get().VisitReplicas(
+                        &Replica::fn_is_memory_replica, [&](Replica& r) {
+                            if (r.is_completed())
+                                dispatch_->Invalidate(
+                                    std::get<MemoryReplicaData>(r.data_));
+                        });
+                if (dispatch_->Pending(rebuild_key)) {
+                    wait_for_invalidation = true;
+                    return tl::make_unexpected(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                }
+            }
             // --- Step 1: safety checks and preemption (only if key exists) ---
             if (accessor.IsPublished()) {
                 auto& metadata = accessor.Get();
@@ -6749,6 +6809,9 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 std::get<MemoryReplicaData>(replica.data_)
                                     .buffer->setAllocationEpoch(
                                         allocation_epoch_);
+                            if (ordered_rebuild_ && replica.is_memory_replica())
+                                dispatch_->Grant(
+                                    std::get<MemoryReplicaData>(replica.data_));
                             eligible_replica_ids.insert(replica.id());
                             replica.mark_processing();
                         });
@@ -6880,6 +6943,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     // maintenance pass, not the write path's: this write fails, the evictor
     // builds headroom, the next one succeeds.
     auto result = AdmitWithDfsRecovery(config, admit);
+    if (wait_for_invalidation && dispatch_->Wait(&rebuild_key))
+        result = AdmitWithDfsRecovery(config, admit);
     if (result && weight_group_operation_lock) {
         weight_manager_.RecordImportWrite(object_id.tenant_id, group_id);
     }
@@ -7921,7 +7986,13 @@ static void LogRemoveRefused(const std::string& key, ErrorCode error) {
 
 auto MasterService::Remove(const std::string& key, const TenantId& tenant_id,
                            bool force) -> tl::expected<void, ErrorCode> {
-    return RemoveObject(key, tenant_id, force, false);
+    auto result = RemoveObject(key, tenant_id, force, false);
+    if (result && ordered_rebuild_) {
+        RebuildDispatch::Key id{ResolveRequestTenantId(tenant_id).value(), key};
+        if (!dispatch_->Wait(&id))
+            return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
+    }
+    return result;
 }
 
 auto MasterService::RemoveObject(const std::string& key,
@@ -8093,6 +8164,9 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
 
     VLOG(1) << "action=remove_by_regex, pattern=" << regex_pattern
             << ", removed_count=" << result.removed_count;
+    shared_lock.unlock();
+    if (ordered_rebuild_ && !dispatch_->Wait())
+        return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
     return result.removed_count;
 }
 
@@ -8153,6 +8227,8 @@ long MasterService::RemoveAll(bool force) {
     VLOG(1) << "action=remove_all_objects"
             << ", removed_count=" << removed_count
             << ", total_freed_size=" << total_freed_size;
+    shared_lock.unlock();
+    if (ordered_rebuild_ && !dispatch_->Wait()) return -1;
     return removed_count;
 }
 
@@ -8183,6 +8259,8 @@ long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
             << ", tenant_id=" << normalized_tenant.value()
             << ", removed_count=" << result.removed_count
             << ", total_freed_size=" << result.freed_bytes;
+    shared_lock.unlock();
+    if (ordered_rebuild_ && !dispatch_->Wait()) return -1;
     return result.removed_count;
 }
 
@@ -8268,6 +8346,13 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
         results[original_idx] = {};  // Success
     }
 
+    snapshot_lock.unlock();
+    if (ordered_rebuild_)
+        for (size_t i = 0; i < keys.size(); ++i) {
+            RebuildDispatch::Key id{normalized_tenant.value(), keys[i]};
+            if (results[i] && !dispatch_->Wait(&id))
+                results[i] = tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
+        }
     return results;
 }
 

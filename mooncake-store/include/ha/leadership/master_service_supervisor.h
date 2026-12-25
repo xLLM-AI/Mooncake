@@ -14,6 +14,11 @@ namespace ha {
 
 namespace detail {
 
+constexpr std::chrono::milliseconds RebuildCollectionWindow(int configured_ms) {
+    return std::chrono::milliseconds(configured_ms < 25000 ? 25000
+                                                           : configured_ms);
+}
+
 class ServingStateGate {
    public:
     template <typename Action>

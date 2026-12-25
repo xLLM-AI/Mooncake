@@ -61,18 +61,4 @@ inline RebuildVersion GetRebuildVersion(const KeyReplicaEntry& entry) {
     return version;
 }
 
-enum class RebuildNotifyOp : uint8_t { UPSERT = 0, ACK = 1, NACK = 2 };
-
-struct RebuildNotify {
-    std::string sender_client_id;
-    RebuildNotifyOp op{RebuildNotifyOp::UPSERT};
-    std::vector<KeyReplicaEntry> entries;
-    std::string reply_endpoint;
-    uint64_t request_id{0};
-    struct_pack::compatible<ErrorCode, 5> error;  // NACK only
-    RebuildNotify() = default;
-};
-YLT_REFL(RebuildNotify, sender_client_id, op, entries, reply_endpoint,
-         request_id, error);
-
 }  // namespace mooncake

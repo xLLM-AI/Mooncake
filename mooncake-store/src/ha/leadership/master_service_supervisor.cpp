@@ -38,23 +38,16 @@ DEFINE_bool(enable_ha_rebuild_gate, false,
             "promotion and only open after client metadata rebuild completes "
             "(two-phase). false (default); true enables the rebuild gate");
 
-// Handshake window after promotion, in milliseconds. While the window is
-// active, normal store traffic remains closed and recovery RPCs such as
-// ReMountSegment and RebuildMetadata remain available. A non-positive value
-// selects the built-in 7000 ms default. This is an advanced setting; size it to
-// cover worst-case failure detection, leader election, and client reconnection.
-DEFINE_int32(
-    rebuild_collect_window_ms, 0,
-    "HA: (advanced, only when enable_ha_rebuild_gate) phase-1 handshake "
-    "window ms to collect client ReMount before locking N; "
-    "<=0 => built-in default 7000 when gate enabled");
+// Recovery RPCs run during collection. The window is not proof of DMA
+// completion and must not release quarantined allocations.
+DEFINE_int32(rebuild_collect_window_ms, 25000,
+             "HA: collect client remounts for at least 25000 ms after "
+             "promotion before closing the recovery roster.");
 
-// Maximum time to keep the store closed after promotion. On expiry, open in
-// degraded mode even if some clients never report completion, preventing a
-// failed client from blocking the entire cluster indefinitely.
+// A timeout is diagnostic. It cannot establish a safe replay boundary.
 DEFINE_int32(rebuild_force_serve_timeout_ms, 120000,
-             "HA: hard upper bound; force store service open this long after "
-             "promotion even if not all clients signaled rebuild-complete");
+             "HA: mark incomplete recovery degraded after this interval. "
+             "Store remains closed until the expected clients finish.");
 
 namespace mooncake {
 namespace ha {
@@ -404,11 +397,10 @@ void ActivateServingState(MasterAdminServer& admin_server,
         return;
     }
     std::weak_ptr<WrappedMasterService> weak = service;
-    const int window_ms = FLAGS_rebuild_collect_window_ms > 0
-                              ? FLAGS_rebuild_collect_window_ms
-                              : 7000;
+    const auto window_ms =
+        detail::RebuildCollectionWindow(FLAGS_rebuild_collect_window_ms);
     std::thread([weak, window_ms] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(window_ms));
+        std::this_thread::sleep_for(window_ms);
         if (auto s = weak.lock())
             s->LockRebuildExpectedClients(s->GetAliveClientsSnapshot());
     }).detach();

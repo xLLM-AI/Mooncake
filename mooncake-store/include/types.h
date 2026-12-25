@@ -520,11 +520,12 @@ struct Segment {
     std::string protocol;
     std::string host_id{};
     struct_pack::compatible<SegmentLocality, 1> locality;
+    struct_pack::compatible<std::string, 2> rebuild_endpoint;
     Segment() = default;
     bool operator==(const Segment&) const = default;
 };
 YLT_REFL(Segment, id, name, base, size, te_endpoint, protocol, host_id,
-         locality);
+         locality, rebuild_endpoint);
 
 /**
  * @brief Allocation strategy type for segment allocation

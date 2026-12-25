@@ -6,7 +6,7 @@
 #include "ascii_string.h"
 #include "allocator.h"
 #include "rebuild_retry.h"
-#include "common/base64.h"
+
 #include "segment.h"
 #include "nof/nof_runtime.h"
 
@@ -87,12 +87,6 @@ bool HasWriteAttempt(const std::vector<Replica::Descriptor>& replicas) {
 
 constexpr size_t kObjectChecksumD2HChunkSize = 8 * 1024 * 1024;
 constexpr auto kInitialLeaderReadyTimeout = std::chrono::seconds(30);
-
-// Notifications travel as JSON strings: binary struct_pack needs base64.
-std::string EncodeRebuildNotify(const RebuildNotify& notification) {
-    const auto bytes = struct_pack::serialize(notification);
-    return base64::Encode(std::string(bytes.begin(), bytes.end()));
-}
 
 class ScopedObjectChecksumBuffer {
    public:
@@ -596,11 +590,7 @@ Client::~Client() {
         storage_heartbeat_thread_.join();
     }
 
-    // === HA rebuild: stop the notify-receiving loop (set flag then join).
-    rebuild_notify_thread_running_.store(false);
-    if (rebuild_notify_thread_.joinable()) {
-        rebuild_notify_thread_.join();
-    }
+    rebuild_server_.reset();
 
     leader_monitor_running_ = false;
     if (leader_monitor_thread_.joinable()) {
@@ -1443,12 +1433,6 @@ std::optional<std::shared_ptr<Client>> Client::Create(
         LOG(ERROR) << "Failed to initialize local hot cache";
     }
 
-    if (client->enable_ha_rebuild_) {
-        client->rebuild_notify_thread_running_.store(true);
-        client->rebuild_notify_thread_ =
-            std::thread(&Client::RebuildNotifyLoop, client.get());
-    }
-
     return client;
 }
 
@@ -1708,7 +1692,7 @@ tl::expected<uint64_t, ErrorCode> Client::ComputeObjectChecksumForSlices(
 tl::expected<void, ErrorCode> Client::VerifyObjectChecksum(
     const std::string& object_key, const std::vector<Slice>& slices,
     size_t object_size, std::optional<uint64_t> expected_checksum) {
-    if (!object_checksum_enabled_ && !enable_ha_rebuild_) {
+    if (!object_checksum_enabled_) {
         return {};
     }
     if (!expected_checksum.has_value()) {
@@ -2272,7 +2256,7 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
                                           std::vector<Slice>& slices,
                                           const ReplicateConfig& config) {
     std::optional<uint64_t> object_checksum;
-    if (object_checksum_enabled_ || enable_ha_rebuild_) {
+    if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
             key, slices, CalculateSliceSize(slices));
         if (!checksum_result) {
@@ -2288,7 +2272,8 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     }
 
     ReplicateConfig client_cfg = AttachHostId(config);
-    if (UsesOwnedStoreTransfers()) client_cfg.fence_write_attempt = true;
+    if (enable_ha_rebuild_ || UsesOwnedStoreTransfers())
+        client_cfg.fence_write_attempt = true;
     AttachHcaAffinity(client_cfg, slices);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -2310,16 +2295,6 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         ErrorCode err = start_result.error();
         if (err == ErrorCode::OBJECT_ALREADY_EXISTS) {
             VLOG(1) << "object_already_exists key=" << key;
-            // Already committed: ownership maintenance must not turn an
-            // idempotent Put into a failure (or wait for an offline owner).
-            auto recorded = BatchRecordCommittedReplicas(
-                {key}, master_client_.tenant_id(), false);
-            if (!recorded.front()) {
-                if (metrics_) metrics_->rebuild_failed_batches.inc();
-                LOG(WARNING)
-                    << "Ownership maintenance for existing key=" << key
-                    << " failed: " << toString(recorded.front().error());
-            }
             return {};
         }
         if (err == ErrorCode::NO_AVAILABLE_HANDLE) {
@@ -2333,7 +2308,8 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     }
 
     const auto write = MakeWriteMeta(key, object_checksum, *start_result);
-    if (UsesOwnedStoreTransfers() && !write.write_attempt) {
+    if ((enable_ha_rebuild_ || UsesOwnedStoreTransfers()) &&
+        !write.write_attempt) {
         LOG(ERROR) << "master did not grant a protected write attempt: " << key;
         return tl::unexpected(ErrorCode::INVALID_WRITE);
     }
@@ -2449,233 +2425,7 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         return tl::unexpected(finalize_decision.error);
     }
 
-    {
-        auto recorded = RecordCommittedReplicas(
-            key, master_client_.tenant_id(),
-            finalize_decision.end_type == ReplicaType::MEMORY ||
-                finalize_decision.end_type == ReplicaType::ALL);
-        if (!recorded) return recorded;
-    }
-
     return {};
-}
-
-// HA ownership recording and bounded acknowledgement retries.
-
-tl::expected<void, ErrorCode> Client::RecordCommittedReplicas(
-    const std::string& key, const std::string& tenant_id,
-    bool memory_committed) {
-    if (!enable_ha_rebuild_ || !memory_committed) return {};
-    return BatchRecordCommittedReplicas({key}, tenant_id).front();
-}
-
-std::vector<tl::expected<void, ErrorCode>> Client::BatchRecordCommittedReplicas(
-    const std::vector<std::string>& keys, const std::string& tenant_id,
-    bool wait_for_ack) {
-    std::vector<tl::expected<void, ErrorCode>> results(keys.size());
-    if (!enable_ha_rebuild_ || keys.empty()) return results;
-    auto committed =
-        master_client_.BatchGetCommittedRebuildEntries(keys, tenant_id);
-    if (committed.size() != keys.size())
-        return {keys.size(), tl::make_unexpected(ErrorCode::RPC_FAIL)};
-    struct OwnerBatch {
-        std::vector<KeyReplicaEntry> entries;
-        std::vector<size_t> indices;
-    };
-    std::unordered_map<std::string, OwnerBatch> by_endpoint;
-    for (size_t index = 0; index < committed.size(); ++index) {
-        if (!committed[index]) {
-            results[index] = tl::make_unexpected(committed[index].error());
-            continue;
-        }
-        auto& entry = *committed[index];
-        std::unordered_map<std::string, std::vector<Replica::Descriptor>> owned;
-        for (const auto& replica : entry.replicas) {
-            if (!replica.is_memory_replica()) continue;
-            const auto& endpoint = RebuildBuffer(replica).transport_endpoint_;
-            owned[endpoint].push_back(replica);
-        }
-        for (auto& [endpoint, replicas] : owned) {
-            entry.replicas = std::move(replicas);
-            auto& batch = by_endpoint[endpoint];
-            batch.entries.push_back(entry);
-            batch.indices.push_back(index);
-        }
-    }
-    std::vector<NotifyTicket> tickets;
-    tickets.reserve(by_endpoint.size());
-    std::vector<std::vector<size_t>> request_indices;
-    for (auto& [endpoint, batch] : by_endpoint) {
-        if (IsMyEndpoint(endpoint)) {
-            auto result = ApplyOwnedRebuildEntries(batch.entries);
-            if (!result)
-                for (const auto index : batch.indices)
-                    results[index] = tl::make_unexpected(result.error());
-        } else {
-            tickets.emplace_back(ParkPendingNotify(endpoint, batch.entries));
-            request_indices.emplace_back(std::move(batch.indices));
-        }
-    }
-    if (wait_for_ack && !tickets.empty() && !WaitForPendingNotifies(tickets)) {
-        std::lock_guard<std::mutex> lock(pending_notifies_mutex_);
-        for (size_t i = 0; i < tickets.size(); ++i) {
-            if (tickets[i]->state == PendingRebuildNotify::State::ACKED)
-                continue;
-            for (const auto index : request_indices[i])
-                if (results[index])
-                    results[index] = tl::make_unexpected(tickets[i]->error);
-        }
-    }
-    return results;
-}
-
-bool Client::IsMyEndpoint(const std::string& ep) {
-    std::lock_guard<std::mutex> lk(mounted_segments_mutex_);
-    for (const auto& [id, seg] : mounted_segments_) {
-        if (seg.te_endpoint == ep) return true;
-    }
-    return false;
-}
-
-void Client::SendUpsertNotify(const std::string& ep,
-                              const std::vector<KeyReplicaEntry>& entries,
-                              uint64_t request_id) {
-    RebuildNotify n;
-    n.sender_client_id = UuidToString(client_id_);
-    n.op = RebuildNotifyOp::UPSERT;
-    n.entries = entries;
-    n.request_id = request_id;
-    n.reply_endpoint = GetSegmentEndpoint();
-    TransferMetadata::NotifyDesc desc;
-    desc.name = n.sender_client_id;
-    desc.notify_msg = EncodeRebuildNotify(n);
-    int rc = transfer_engine_->sendNotifyByName(ep, desc);
-    if (rc != 0) {
-        LOG(WARNING) << "sendNotify UPSERT to " << ep << " rc=" << rc
-                     << " (will retry)";
-    }
-}
-
-void Client::DropPendingNotifyLocked(uint64_t request_id, const char* reason,
-                                     bool capacity) {
-    auto it = pending_notifies_.find(request_id);
-    if (it == pending_notifies_.end()) return;
-    auto& ticket = *it->second;
-    ticket.state = PendingRebuildNotify::State::DROPPED;
-    pending_notify_entries_ -= ticket.entries.size();
-    pending_notify_bytes_ -= ticket.encoded_entries.size();
-    pending_notifies_.erase(it);
-    if (metrics_) {
-        metrics_->rebuild_failed_batches.inc();
-        if (capacity) metrics_->rebuild_notify_capacity_drops.inc();
-    }
-    LOG(WARNING) << "[HA-REBUILD] dropped ownership notification request="
-                 << request_id << " reason=" << reason;
-    pending_notifies_cv_.notify_all();
-}
-
-Client::NotifyTicket Client::ParkPendingNotify(
-    const std::string& ep, const std::vector<KeyReplicaEntry>& entries) {
-    auto encoded = struct_pack::serialize(entries);
-    std::lock_guard<std::mutex> lk(pending_notifies_mutex_);
-    // Coalesce exact retries only. Replacing a different version/key could
-    // incorrectly ACK the writer whose record was overwritten.
-    for (const auto& [id, pending] : pending_notifies_) {
-        if (pending->endpoint == ep && pending->encoded_entries == encoded)
-            return pending;
-    }
-    auto ticket = std::make_shared<PendingRebuildNotify>();
-    ticket->endpoint = ep;
-    ticket->request_id = next_notify_id_++;
-    ticket->created_at = ticket->next_retry = std::chrono::steady_clock::now();
-    // Reserve room for other owners. Capacity pressure may evict only this
-    // endpoint's own work, never an unrelated writer awaiting a healthy ACK.
-    const auto reject = [&] {
-        ticket->state = PendingRebuildNotify::State::DROPPED;
-        if (metrics_) {
-            metrics_->rebuild_failed_batches.inc();
-            metrics_->rebuild_notify_capacity_drops.inc();
-        }
-        LOG(WARNING) << "[HA-REBUILD] ownership queue capacity exceeded ep="
-                     << ep;
-        return ticket;
-    };
-    if (entries.size() > kMaxPendingNotifyEntries / 4 ||
-        encoded.size() > kMaxPendingNotifyBytes / 4)
-        return reject();
-    for (;;) {
-        size_t messages = 0, entry_count = entries.size(),
-               bytes = encoded.size();
-        auto oldest = pending_notifies_.end();
-        for (auto it = pending_notifies_.begin(); it != pending_notifies_.end();
-             ++it) {
-            if (it->second->endpoint != ep) continue;
-            ++messages;
-            entry_count += it->second->entries.size();
-            bytes += it->second->encoded_entries.size();
-            if (oldest == pending_notifies_.end() || it->first < oldest->first)
-                oldest = it;
-        }
-        if (messages < kMaxPendingNotifies / 4 &&
-            entry_count <= kMaxPendingNotifyEntries / 4 &&
-            bytes <= kMaxPendingNotifyBytes / 4 &&
-            pending_notifies_.size() < kMaxPendingNotifies &&
-            pending_notify_entries_ + entries.size() <=
-                kMaxPendingNotifyEntries &&
-            pending_notify_bytes_ + encoded.size() <= kMaxPendingNotifyBytes)
-            break;
-        if (oldest == pending_notifies_.end()) return reject();
-        DropPendingNotifyLocked(oldest->first, "endpoint capacity", true);
-    }
-    ticket->entries = entries;
-    ticket->encoded_entries = std::move(encoded);
-    pending_notify_entries_ += entries.size();
-    pending_notify_bytes_ += ticket->encoded_entries.size();
-    pending_notifies_.emplace(ticket->request_id, ticket);
-    return ticket;
-}
-
-void Client::FlushPendingNotifies() {
-    std::vector<NotifyTicket> due;
-    const auto now = std::chrono::steady_clock::now();
-    {
-        std::lock_guard<std::mutex> lk(pending_notifies_mutex_);
-        for (auto it = pending_notifies_.begin();
-             it != pending_notifies_.end();) {
-            auto ticket = (it++)->second;
-            if (now - ticket->created_at >= kNotifyTtl ||
-                (ticket->attempts >= kMaxNotifyAttempts &&
-                 now >= ticket->next_retry)) {
-                DropPendingNotifyLocked(ticket->request_id, "retry/TTL limit");
-                continue;
-            }
-            // Bound each sweep; copy shared tickets, not the entire table.
-            if (now < ticket->next_retry || due.size() >= 64) continue;
-            const auto delay = std::chrono::milliseconds(
-                std::min<int64_t>(100LL << ticket->attempts, 10000));
-            ++ticket->attempts;
-            ticket->next_retry = now + delay;
-            due.emplace_back(std::move(ticket));
-        }
-    }
-    for (const auto& ticket : due)
-        SendUpsertNotify(ticket->endpoint, ticket->entries, ticket->request_id);
-}
-
-bool Client::WaitForPendingNotifies(const std::vector<NotifyTicket>& tickets) {
-    std::unique_lock<std::mutex> lock(pending_notifies_mutex_);
-    pending_notifies_cv_.wait_for(
-        lock, std::chrono::milliseconds(rebuild_notify_timeout_ms_.load()),
-        [&] {
-            return std::all_of(
-                tickets.begin(), tickets.end(), [](const auto& t) {
-                    return t->state != PendingRebuildNotify::State::PENDING;
-                });
-        });
-    // Expiration/eviction is failure, never an acknowledgement.
-    return std::all_of(tickets.begin(), tickets.end(), [](const auto& t) {
-        return t->state == PendingRebuildNotify::State::ACKED;
-    });
 }
 
 bool Client::ObserveRebuildEpoch(const PingResponse& response,
@@ -2690,7 +2440,7 @@ bool Client::ObserveRebuildEpoch(const PingResponse& response,
         response.allocation_epoch.value_or(response.view_version_id);
     if (epoch < rebuild_master_epoch_) return false;
     rebuild_master_epoch_ = epoch;
-    rebuild_notify_view_ = response.view_version_id;
+    local_replica_table_.BeginEpoch(epoch, client_id_);
     rebuild_connection_pending_ = false;
     return true;
 }
@@ -2710,178 +2460,10 @@ bool Client::IsActiveOwnedReplica(const Replica::Descriptor& replica) const {
         });
 }
 
-void Client::UpdateRebuildFenceMetrics() {
-    const auto usage = local_replica_table_.GetFenceUsage();
-    if (metrics_) {
-        metrics_->rebuild_fence_keys.update(usage.keys);
-        metrics_->rebuild_fence_bytes.update(usage.bytes);
-        metrics_->rebuild_fence_ranges.update(usage.ranges);
-    }
-    const bool near = usage.near_limit();
-    if (near && !rebuild_fence_warned_)
-        LOG(WARNING) << "[HA-REBUILD] ownership fences at or above 80% budget: "
-                     << "keys=" << usage.keys << "/" << usage.key_limit
-                     << " bytes=" << usage.bytes << "/" << usage.byte_limit
-                     << " ranges=" << usage.ranges << "/" << usage.range_limit;
-    rebuild_fence_warned_ = near;
-}
-
-tl::expected<void, ErrorCode> Client::ApplyOwnedRebuildEntries(
-    const std::vector<KeyReplicaEntry>& entries) {
-    std::vector<KeyReplicaEntry> replay;
-    ViewVersionId view;
-    int64_t epoch;
-    uint64_t replay_id = 0;
-    {
-        // Same short lock order as unmount. A validated allocation cannot be
-        // inserted after its segment has been successfully removed.
-        std::lock_guard segments_lock(mounted_segments_mutex_);
-        std::lock_guard table_lock(local_replica_table_mutex_);
-        for (const auto& entry : entries) {
-            if (entry.replicas.empty() || entry.size == 0)
-                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-            for (const auto& replica : entry.replicas) {
-                if (!replica.is_memory_replica())
-                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-                const auto& buffer = RebuildBuffer(replica);
-                if (buffer.size_ != entry.size ||
-                    buffer.allocationExtent() < entry.size)
-                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-                const bool owned = IsActiveOwnedReplica(replica);
-                if (!owned)
-                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-            }
-        }
-        view = rebuild_replay_view_.value_or(rebuild_notify_view_);
-        epoch = rebuild_master_epoch_;
-        for (const auto& entry : entries) {
-            auto canonical = entry;
-            if (canonical.tenant_id.empty()) canonical.tenant_id = "default";
-            canonical.version = GetRebuildVersion(canonical);
-            auto needed = canonical;
-            needed.replicas.clear();
-            for (const auto& replica : canonical.replicas) {
-                auto recorded = local_replica_table_.Record(canonical, replica);
-                UpdateRebuildFenceMetrics();
-                if (!recorded) {
-                    // Earlier entries/replicas may already need replay. A
-                    // later admission failure must not let completion pass;
-                    // a subsequent snapshot covers this failed work ticket.
-                    if (!replay.empty() || !needed.replicas.empty()) {
-                        owned_replay_pending_[next_owned_replay_id_++] = true;
-                        rebuild_retry_pending_.store(true);
-                        owned_replay_cv_.notify_all();
-                    }
-                    if (metrics_) {
-                        metrics_->rebuild_failed_batches.inc();
-                        metrics_->rebuild_fence_exhausted.inc();
-                    }
-                    LOG(WARNING) << "[HA-REBUILD] REBUILD_FENCE_EXHAUSTED: "
-                                    "ownership history, not segment space";
-                    return tl::make_unexpected(recorded.error());
-                }
-                if (local_replica_table_.NeedsReplay(canonical, replica, epoch))
-                    needed.replicas.push_back(replica);
-            }
-            if (!needed.replicas.empty()) replay.push_back(std::move(needed));
-        }
-        if (rebuild_connection_pending_) {
-            rebuild_retry_pending_.store(true);
-            return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
-        }
-        if (!replay.empty()) {
-            replay_id = next_owned_replay_id_++;
-            owned_replay_pending_[replay_id] = false;
-        }
-    }
-    if (!replay_id) return {};
-    auto result = ReplayRebuildEntries(replay, view);
-    {
-        std::lock_guard lock(local_replica_table_mutex_);
-        auto pending = owned_replay_pending_.find(replay_id);
-        if (pending != owned_replay_pending_.end()) {
-            if (result) {
-                for (const auto& entry : replay)
-                    local_replica_table_.MarkReplayed(entry, epoch);
-                owned_replay_pending_.erase(pending);
-            } else {
-                pending->second = true;
-                rebuild_retry_pending_.store(true);
-            }
-        }
-        owned_replay_cv_.notify_all();
-    }
-    return result;
-}
-
-// --- notify receive loop -----------------------------------------------------
-void Client::RebuildNotifyLoop() {
-    while (rebuild_notify_thread_running_.load()) {
-        FlushPendingNotifies();
-        std::vector<TransferMetadata::NotifyDesc> notifies;
-        int rc = rebuild_notifies_paused_.load()
-                     ? -1
-                     : transfer_engine_->getNotifies(notifies);
-        if (rc == 0) {
-            for (auto& notification : notifies) {
-                // Reverse of the send side: base64-decode the JSON-carried
-                // string back to binary, then struct_pack-deserialize.
-                std::string bin = base64::Decode(notification.notify_msg);
-                RebuildNotify n;
-                auto ec =
-                    struct_pack::deserialize_to(n, bin.data(), bin.size());
-                if (ec != struct_pack::errc::ok) continue;
-                if (n.op == RebuildNotifyOp::ACK ||
-                    n.op == RebuildNotifyOp::NACK) {
-                    if (n.sender_client_id != UuidToString(client_id_))
-                        continue;
-                    std::lock_guard<std::mutex> lock(pending_notifies_mutex_);
-                    auto pending = pending_notifies_.find(n.request_id);
-                    if (pending != pending_notifies_.end() &&
-                        pending->second->endpoint == n.reply_endpoint) {
-                        auto& ticket = *pending->second;
-                        ticket.state =
-                            n.op == RebuildNotifyOp::ACK
-                                ? PendingRebuildNotify::State::ACKED
-                                : PendingRebuildNotify::State::REJECTED;
-                        if (n.op == RebuildNotifyOp::NACK) {
-                            ticket.error =
-                                n.error.value_or(ErrorCode::INVALID_PARAMS);
-                            if (ticket.error == ErrorCode::OK)
-                                ticket.error = ErrorCode::INVALID_PARAMS;
-                        }
-                        pending_notify_entries_ -= ticket.entries.size();
-                        pending_notify_bytes_ -= ticket.encoded_entries.size();
-                        pending_notifies_.erase(pending);
-                        pending_notifies_cv_.notify_all();
-                    }
-                    continue;
-                }
-                if (n.op != RebuildNotifyOp::UPSERT) continue;
-                auto applied = ApplyOwnedRebuildEntries(n.entries);
-                RebuildNotify acknowledgement;
-                acknowledgement.sender_client_id = n.sender_client_id;
-                acknowledgement.op =
-                    applied ? RebuildNotifyOp::ACK : RebuildNotifyOp::NACK;
-                if (!applied) acknowledgement.error = applied.error();
-                acknowledgement.request_id = n.request_id;
-                acknowledgement.reply_endpoint = GetSegmentEndpoint();
-                TransferMetadata::NotifyDesc reply;
-                reply.name = UuidToString(client_id_);
-                reply.notify_msg = EncodeRebuildNotify(acknowledgement);
-                transfer_engine_->sendNotifyByName(n.reply_endpoint, reply);
-            }
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-}
-
-// --- reconnect resend --------------------------------------------------------
 // On reconnect, snapshot the local table and resend it (batched) to the empty
 // new master via the RebuildMetadata RPC.
 tl::expected<void, ErrorCode> Client::ReplayRebuildEntries(
     std::vector<KeyReplicaEntry>& entries, ViewVersionId view_version) {
-    // ACK loss can leave an old ownership record after its bytes were reused.
     // Validate while mounted; never hold a memory/table lock across the RPC.
     for (auto& entry : entries) {
         std::optional<ErrorCode> error;
@@ -2912,7 +2494,7 @@ tl::expected<void, ErrorCode> Client::ReplayRebuildEntries(
                 rejected.replicas = {replica};
                 std::lock_guard table_lock(local_replica_table_mutex_);
                 local_replica_table_.ForgetSnapshotEntry(rejected);
-                UpdateRebuildFenceMetrics();
+
                 if (metrics_) metrics_->rebuild_failed_batches.inc();
                 LOG(WARNING)
                     << "[HA-REBUILD] discarding changed/retired replica key="
@@ -2939,7 +2521,6 @@ tl::expected<void, ErrorCode> Client::ReplayRebuildEntries(
         std::lock_guard<std::mutex> lock(local_replica_table_mutex_);
         if (rebuild_replay_view_ == view_version) {
             local_replica_table_.ForgetSnapshotEntry(entry);
-            UpdateRebuildFenceMetrics();
         }
     }
     return {};
@@ -2954,13 +2535,10 @@ tl::expected<void, ErrorCode> Client::ResendLocalReplicaTable(
         return tl::make_unexpected(ErrorCode::INVALID_VERSION);
     const auto epoch = ping->allocation_epoch.value_or(ping->view_version_id);
     std::vector<KeyReplicaEntry> snapshot;
-    uint64_t replay_cutoff;
     {
         std::lock_guard<std::mutex> lock(local_replica_table_mutex_);
-        if (rebuild_replay_view_ != view_version) owned_replay_pending_.clear();
         rebuild_replay_view_ = view_version;
         snapshot = local_replica_table_.Snapshot();
-        replay_cutoff = next_owned_replay_id_;
     }
     constexpr size_t kBatchSize = 256;
     for (size_t i = 0; i < snapshot.size(); i += kBatchSize) {
@@ -2982,35 +2560,8 @@ tl::expected<void, ErrorCode> Client::ResendLocalReplicaTable(
             rebuild_retry_pending_.store(true);
             return tl::make_unexpected(ErrorCode::INVALID_VERSION);
         }
-        // Snapshot covered older tickets, not notifications accepted during
-        // RPCs.
-        for (const auto& entry : snapshot)
-            local_replica_table_.MarkReplayed(entry, epoch);
-        owned_replay_pending_.erase(
-            owned_replay_pending_.begin(),
-            owned_replay_pending_.lower_bound(replay_cutoff));
-        owned_replay_cv_.notify_all();
     }
-    rebuild_snapshot_count_.fetch_add(1);
-    return {};
-}
 
-tl::expected<void, ErrorCode> Client::WaitForOwnedReplays(
-    ViewVersionId view_version) {
-    std::unique_lock<std::mutex> lock(local_replica_table_mutex_);
-    owned_replay_cv_.wait_for(
-        lock, std::chrono::milliseconds(rebuild_notify_timeout_ms_.load()),
-        [&] {
-            return rebuild_replay_view_ != view_version ||
-                   owned_replay_pending_.empty() ||
-                   std::any_of(owned_replay_pending_.begin(),
-                               owned_replay_pending_.end(),
-                               [](const auto& entry) { return entry.second; });
-        });
-    if (rebuild_replay_view_ != view_version)
-        return tl::make_unexpected(ErrorCode::INVALID_VERSION);
-    if (!owned_replay_pending_.empty())
-        return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
     return {};
 }
 
@@ -3077,7 +2628,7 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config) {
     std::optional<uint64_t> object_checksum;
-    if (object_checksum_enabled_ || enable_ha_rebuild_) {
+    if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
             key, slices, CalculateSliceSize(slices));
         if (!checksum_result) {
@@ -3093,7 +2644,8 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     }
 
     ReplicateConfig client_cfg = AttachHostId(config);
-    if (UsesOwnedStoreTransfers()) client_cfg.fence_write_attempt = true;
+    if (enable_ha_rebuild_ || UsesOwnedStoreTransfers())
+        client_cfg.fence_write_attempt = true;
     AttachHcaAffinity(client_cfg, slices);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -3120,7 +2672,8 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     }
 
     const auto write = MakeWriteMeta(key, object_checksum, *start_result);
-    if (UsesOwnedStoreTransfers() && !write.write_attempt) {
+    if ((enable_ha_rebuild_ || UsesOwnedStoreTransfers()) &&
+        !write.write_attempt) {
         LOG(ERROR) << "master did not grant a protected write attempt: " << key;
         return tl::unexpected(ErrorCode::INVALID_WRITE);
     }
@@ -3239,10 +2792,7 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
         hot_cache_->RemoveHotKey(key);
     }
 
-    return RecordCommittedReplicas(
-        key, master_client_.tenant_id(),
-        finalize_decision.end_type == ReplicaType::MEMORY ||
-            finalize_decision.end_type == ReplicaType::ALL);
+    return {};
 }
 
 // TODO: `client.cpp` is too long, consider split it into multiple files
@@ -3408,7 +2958,7 @@ std::vector<PutOperation> Client::CreatePutOperations(
 }
 
 void Client::ComputeBatchObjectChecksums(std::vector<PutOperation>& ops) {
-    if (!object_checksum_enabled_ && !enable_ha_rebuild_) {
+    if (!object_checksum_enabled_) {
         return;
     }
     for (auto& op : ops) {
@@ -3543,7 +3093,7 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
     auto base_config = input_config;
     if (!allow_write_attempt) {
         base_config.fence_write_attempt.reset();
-    } else if (UsesOwnedStoreTransfers()) {
+    } else if (enable_ha_rebuild_ || UsesOwnedStoreTransfers()) {
         base_config.fence_write_attempt = true;
     }
     std::vector<std::string> keys;
@@ -3649,7 +3199,8 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
 void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
                               const ReplicateConfig& input_config) {
     auto base_config = input_config;
-    if (UsesOwnedStoreTransfers()) base_config.fence_write_attempt = true;
+    if (enable_ha_rebuild_ || UsesOwnedStoreTransfers())
+        base_config.fence_write_attempt = true;
     std::vector<std::string> keys;
     std::vector<std::vector<uint64_t>> slice_lengths;
     std::vector<size_t> active_indices;
@@ -4302,7 +3853,7 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
             return;
         }
         std::vector<tl::expected<void, ErrorCode>> responses;
-        if (UsesOwnedStoreTransfers()) {
+        if (enable_ha_rebuild_ || UsesOwnedStoreTransfers()) {
             responses = master_client_.BatchRevokeWriteAttempts(
                 MakeBatchRevokeMetas(ops, group.indices), replica_type);
         } else {
@@ -4469,7 +4020,7 @@ void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
     // Process failed operations that need cleanup
     if (!failed_keys.empty()) {
         std::vector<tl::expected<void, ErrorCode>> revoke_responses;
-        if (UsesOwnedStoreTransfers()) {
+        if (enable_ha_rebuild_ || UsesOwnedStoreTransfers()) {
             revoke_responses = master_client_.BatchRevokeWriteAttempts(
                 MakeBatchRevokeMetas(ops, failed_indices), ReplicaType::ALL);
         } else {
@@ -4517,14 +4068,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
     const std::vector<PutOperation>& ops) {
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(ops.size());
-    std::vector<std::string> committed_keys;
-    std::vector<size_t> committed_indices;
-    if (enable_ha_rebuild_) {
-        committed_keys.reserve(ops.size());
-        committed_indices.reserve(ops.size());
-    }
-
-    std::vector<std::string> existing_keys;
     int no_available_handle_count = 0;
     for (const auto& op : ops) {
         // With the new structure, result is always set (never nullopt)
@@ -4537,9 +4080,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
             // unreachable for BatchUpsert — kept for BatchPut compatibility.
             if (op.result.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
                 results.back() = {};
-                if (enable_ha_rebuild_) {
-                    existing_keys.push_back(op.key);
-                }
                 continue;
             }
             if (op.result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
@@ -4552,12 +4092,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
                                    : "");
             }
         } else {
-            if (enable_ha_rebuild_ &&
-                op.transfer_summary.failed_memory_transfers == 0 &&
-                op.transfer_summary.successful_memory_transfers > 0) {
-                committed_keys.push_back(op.key);
-                committed_indices.push_back(results.size() - 1);
-            }
             VLOG(1) << "Operation for key " << op.key
                     << " completed successfully";
         }
@@ -4565,24 +4099,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
     if (no_available_handle_count > 0) {
         LOG(WARNING) << "BatchPut failed for " << no_available_handle_count
                      << " keys" << PUT_NO_SPACE_HELPER_STR;
-    }
-
-    if (!existing_keys.empty()) {
-        auto recorded = BatchRecordCommittedReplicas(
-            existing_keys, master_client_.tenant_id(), false);
-        for (size_t i = 0; i < recorded.size(); ++i) {
-            if (recorded[i]) continue;
-            if (metrics_) metrics_->rebuild_failed_batches.inc();
-            LOG(WARNING) << "Ownership maintenance for existing key="
-                         << existing_keys[i]
-                         << " failed: " << toString(recorded[i].error());
-        }
-    }
-    if (!committed_keys.empty()) {
-        auto recorded = BatchRecordCommittedReplicas(
-            committed_keys, master_client_.tenant_id());
-        for (size_t index = 0; index < recorded.size(); ++index)
-            results[committed_indices[index]] = std::move(recorded[index]);
     }
     return results;
 }
@@ -4940,9 +4456,9 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
 
     if (enable_ha_rebuild_) {
         std::lock_guard table_lock(local_replica_table_mutex_);
-        local_replica_table_.ForgetRegion(it->second.base, it->second.size,
+        local_replica_table_.ForgetRegion(it->first, it->second.base,
+                                          it->second.size,
                                           mounted_segments_.size() == 1);
-        UpdateRebuildFenceMetrics();
     }
     mounted_segments_.erase(it);
     return {};
@@ -5022,6 +4538,29 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
             segment.te_endpoint = local_hostname_;
         }
 
+        if (enable_ha_rebuild_) {
+            auto [host, unused] = parseHostNameWithPort(local_hostname_);
+            if (!rebuild_server_) {
+                receiver_.apply = [this](const RebuildBatch& batch) {
+                    std::scoped_lock lock(mounted_segments_mutex_,
+                                          local_replica_table_mutex_);
+                    if (rebuild_connection_pending_)
+                        return RebuildAck{0, {}, 0, ErrorCode::INVALID_VERSION};
+                    return local_replica_table_.Apply(
+                        batch, [this](const auto& r) {
+                            return IsActiveOwnedReplica(r);
+                        });
+                };
+                auto server =
+                    std::make_shared<coro_rpc::coro_rpc_server>(1, 0, host);
+                server->register_handler<&RebuildReceiver::Receive>(&receiver_);
+                if (server->async_start().hasResult())
+                    return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+                rebuild_server_ = std::move(server);
+            }
+            segment.rebuild_endpoint =
+                host + ":" + std::to_string(rebuild_server_->port());
+        }
         auto mount_result = master_client_.MountSegment(segment);
         if (!mount_result) {
             ErrorCode err = mount_result.error();
@@ -5063,10 +4602,9 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentById(
 
     if (enable_ha_rebuild_) {
         std::lock_guard table_lock(local_replica_table_mutex_);
-        local_replica_table_.ForgetRegion(segment->second.base,
+        local_replica_table_.ForgetRegion(segment->first, segment->second.base,
                                           segment->second.size,
                                           mounted_segments_.size() == 1);
-        UpdateRebuildFenceMetrics();
     }
     gracefully_unmounting_segments_.emplace(segment->first, segment->second);
     if (cleanup_callback) {
@@ -6631,8 +6169,6 @@ void Client::StorageHeartbeatThreadMain() {
         };
         ops.signal_complete = [&] {
             if (!enable_ha_rebuild_) return tl::expected<void, ErrorCode>{};
-            auto replayed = WaitForOwnedReplays(view_version);
-            if (!replayed) return replayed;
             uint64_t generation;
             int64_t epoch;
             {
@@ -6652,9 +6188,7 @@ void Client::StorageHeartbeatThreadMain() {
                     return tl::expected<void, ErrorCode>{
                         tl::make_unexpected(ErrorCode::INVALID_VERSION)};
                 rebuild_replay_view_.reset();
-                // Retire this attempt under the same lock as its window.
-                // A later notify/connection failure may request another retry.
-                rebuild_retry_pending_.store(!owned_replay_pending_.empty());
+                rebuild_retry_pending_.store(false);
             }
             return complete;
         };
