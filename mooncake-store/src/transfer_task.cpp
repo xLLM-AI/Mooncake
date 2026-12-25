@@ -1089,6 +1089,7 @@ void TransferEngineOperationState::check_task_status() {
                 // This transfer is done successfully
                 break;
             case TransferStatusEnum::FAILED:
+            case TransferStatusEnum::TIMEOUT:
             case TransferStatusEnum::CANCELED:
             case TransferStatusEnum::INVALID:
 #ifndef USE_ASCEND_DIRECT
@@ -1245,6 +1246,8 @@ void TransferEngineOperationState::wait_for_completion() {
         // Continue polling
         VLOG(1) << "Transfer engine operation still pending for batch "
                 << batch_id_;
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
 }
 

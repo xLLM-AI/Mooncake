@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <unistd.h>
 
 #include "common/client_buffer_allocation.h"
 
@@ -104,8 +105,14 @@ AlignedClientBufferAllocator::create(size_t size, const std::string& protocol,
         return nullptr;
     }
 
-    // Align size up to kDirectIOAlignment
-    size_t aligned_size = align_up(size, kDirectIOAlignment);
+    // Align size up to kDirectIOAlignment (and PMD hugepage alignment on
+    // Ascend so hixl::RegisterMem(MEM_HOST) succeeds for the full mapped size).
+    size_t target_alignment = kDirectIOAlignment;
+    if (protocol == kAscendProtocol) {
+        const long page_size = sysconf(_SC_PAGESIZE);
+        target_alignment = (page_size == 65536) ? SZ_512MB : SZ_2MB;
+    }
+    size_t aligned_size = align_up(size, target_alignment);
 
     const bool use_protocol_allocator = UseProtocolAllocator(protocol);
     const bool use_mmap_hugepage = use_hugepage && !use_protocol_allocator;

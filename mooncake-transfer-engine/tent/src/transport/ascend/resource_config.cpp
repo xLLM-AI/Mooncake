@@ -361,19 +361,14 @@ std::map<std::string, std::string> WithHixlListenPort(
             root = std::move(parsed);
         }
     }
+    // CANN 9.1 HIXL expects the literal flat dotted key with a string value:
+    // {"comm_resource_config.listen_port": "26666"}. Nested integer values are
+    // ignored by HIXL, causing silent fallback to default port 16666.
     if (root.contains("comm_resource_config") &&
         root["comm_resource_config"].is_object()) {
-        root["comm_resource_config"]["listen_port"] =
-            static_cast<int>(listen_port);
-        root.erase("comm_resource_config.listen_port");
-    } else {
-        // The environment commonly uses the flat-key form. Replace an
-        // existing value instead of leaving two representations with
-        // different ports for the HIXL parser to resolve ambiguously.
-        root.erase("comm_resource_config.listen_port");
-        root["comm_resource_config.listen_port"] =
-            static_cast<int>(listen_port);
+        root["comm_resource_config"].erase("listen_port");
     }
+    root["comm_resource_config.listen_port"] = std::to_string(listen_port);
     out["GlobalResourceConfig"] = root.dump();
     return out;
 }

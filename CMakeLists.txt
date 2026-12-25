@@ -133,8 +133,6 @@ if(WITH_TE AND USE_TENT)
 endif()
 if((WITH_TE AND USE_REDIS) OR (WITH_STORE AND STORE_USE_REDIS))
   mooncake_provide_hiredis(REQUIRED)
-elseif(WITH_TE AND USE_TENT)
-  mooncake_provide_hiredis()
 endif()
 
 # Define ASIO macros before building targets that include ASIO headers.

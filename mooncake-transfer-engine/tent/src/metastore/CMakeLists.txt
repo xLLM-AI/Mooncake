@@ -17,7 +17,7 @@ endfunction()
 
 if (USE_ETCD)
     message(STATUS "Etcd metastore support: Enabled")
-    add_metastore_module(etcd DEPS ${CMAKE_BINARY_DIR}/mooncake-common/etcd/libetcd_wrapper.so)
+    add_metastore_module(etcd DEPS ${mooncake_BINARY_DIR}/mooncake-common/etcd/libetcd_wrapper.so)
     add_dependencies(metastore_etcd build_etcd_wrapper)
 endif()
 

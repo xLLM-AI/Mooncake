@@ -36,7 +36,9 @@ namespace tent {
 namespace {
 
 constexpr int64_t kMillisToNano = 1000000;
+constexpr int64_t kPollCooldownNs = 50000;  // 50us per-group HIXL poll dedup
 constexpr int kMaxInflightReqs = 100;
+constexpr size_t kMaxOpsPerTransfer = 128;
 
 bool IsHostMem(const std::string& location, void* addr) {
     if (location.rfind("cpu", 0) == 0) {
@@ -51,7 +53,7 @@ bool IsHostMem(const std::string& location, void* addr) {
                    << aclGetRecentErrMsg();
         return true;
     }
-    return attributes.location.type == ACL_MEM_LOCATION_TYPE_HOST;
+    return attributes.location.type != ACL_MEM_LOCATION_TYPE_DEVICE;
 }
 
 TransferStatusEnum FromHixlState(HixlXferState state) {
@@ -376,7 +378,18 @@ Status AscendDirectTransport::submitTransferTasks(
             &task);
     }
     for (auto& [key, tasks] : groups) {
-        startGroup(key.second.first, key.first, key.second.second, tasks);
+        if (tasks.size() <= kMaxOpsPerTransfer) {
+            startGroup(key.second.first, key.first, key.second.second, tasks);
+            continue;
+        }
+        for (size_t offset = 0; offset < tasks.size();
+             offset += kMaxOpsPerTransfer) {
+            const size_t end =
+                std::min(offset + kMaxOpsPerTransfer, tasks.size());
+            std::vector<HixlTask*> chunk(tasks.begin() + offset,
+                                         tasks.begin() + end);
+            startGroup(key.second.first, key.first, key.second.second, chunk);
+        }
     }
     return Status::OK();
 }
@@ -702,6 +715,13 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
     const auto now = getCurrentTimeInNano();
     if (now >= 0 && task.start_time_ns >= 0 &&
         (now - task.start_time_ns) > transfer_timeout_ns_) {
+        LOG(WARNING) << "AscendDirectTransport transfer timeout: remote="
+                     << task.remote_hixl
+                     << " local_engine_idx=" << task.local_engine_idx
+                     << " batch_size=" << task.batch_size
+                     << " local_copy=" << task.local_copy
+                     << " elapsed_ms="
+                     << ((now - task.start_time_ns) / kMillisToNano);
         if (task.local_copy) {
             failLocalCopyStream(task.local_engine_idx,
                                 TransferStatusEnum::TIMEOUT);
@@ -757,22 +777,60 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         return Status::OK();
     }
 
-    HixlXferState xfer_status = HixlXferState::Waiting;
-    auto err = engines_[task.local_engine_idx]->getTransferStatus(
-        task.req_handle, xfer_status);
-    const auto mapped = FromHixlState(xfer_status);
-    if (!err.ok() || mapped == TransferStatusEnum::FAILED) {
-        failEntireRoute(task.local_engine_idx, task.remote_hixl,
-                        TransferStatusEnum::FAILED, /*disconnect=*/false);
-    } else if (mapped == TransferStatusEnum::TIMEOUT) {
-        failEntireRoute(task.local_engine_idx, task.remote_hixl,
-                        TransferStatusEnum::TIMEOUT, /*disconnect=*/true);
-    } else if (mapped == TransferStatusEnum::COMPLETED) {
+    // Deduplicate and serialize HIXL polling per group handle so multiple
+    // tasks/threads sharing one TransferReq never hammer HIXL or double-poll.
+    bool should_poll = false;
+    {
         std::lock_guard<std::mutex> lock(req_mutex_);
         auto git = groups_.find(task.req_handle);
         if (git != groups_.end() &&
             git->second.status == TransferStatusEnum::PENDING) {
-            git->second.status = TransferStatusEnum::COMPLETED;
+            const bool cooled_down =
+                git->second.last_poll_ns == 0 || now < 0 ||
+                (now - git->second.last_poll_ns) >= kPollCooldownNs;
+            if (!git->second.polling && cooled_down) {
+                git->second.polling = true;
+                git->second.last_poll_ns = now;
+                should_poll = true;
+            }
+        }
+    }
+    if (!should_poll) {
+        completePolledTask(task);
+        status = TransferStatus{task.status_word, task.transferred_bytes};
+        return Status::OK();
+    }
+
+    HixlXferState xfer_status = HixlXferState::Waiting;
+    auto err = engines_[task.local_engine_idx]->getTransferStatus(
+        task.req_handle, xfer_status);
+    bool already_terminal = false;
+    {
+        std::lock_guard<std::mutex> lock(req_mutex_);
+        auto git = groups_.find(task.req_handle);
+        if (git != groups_.end()) {
+            git->second.polling = false;
+            already_terminal =
+                (git->second.status != TransferStatusEnum::PENDING);
+        } else {
+            already_terminal = true;
+        }
+    }
+    if (!already_terminal) {
+        const auto mapped = FromHixlState(xfer_status);
+        if (!err.ok() || mapped == TransferStatusEnum::FAILED) {
+            failEntireRoute(task.local_engine_idx, task.remote_hixl,
+                            TransferStatusEnum::FAILED, /*disconnect=*/false);
+        } else if (mapped == TransferStatusEnum::TIMEOUT) {
+            failEntireRoute(task.local_engine_idx, task.remote_hixl,
+                            TransferStatusEnum::TIMEOUT, /*disconnect=*/true);
+        } else if (mapped == TransferStatusEnum::COMPLETED) {
+            std::lock_guard<std::mutex> lock(req_mutex_);
+            auto git = groups_.find(task.req_handle);
+            if (git != groups_.end() &&
+                git->second.status == TransferStatusEnum::PENDING) {
+                git->second.status = TransferStatusEnum::COMPLETED;
+            }
         }
     }
 

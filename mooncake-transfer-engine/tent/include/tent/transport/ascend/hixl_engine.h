@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "tent/common/status.h"
@@ -129,6 +130,7 @@ class HixlEngine {
     std::mutex mutex_;
     std::unique_ptr<Vendor> vendor_;
     std::map<void*, void*> addr_to_handle_;
+    std::unordered_map<void*, std::string> active_reqs_;
     std::vector<std::string> remotes_;
     std::string name_;
     aclrtContext context_{nullptr};
