@@ -502,6 +502,8 @@ void SubmitStoreGroup(TransferSubmitter& submitter, Group& group,
                 ErrorCode::TRANSFER_FAIL);
         return;
     }
+    const size_t chunk_limit =
+        TransferSubmitter::storeStagingChunkBytes(*capacity);
     for (size_t begin = 0; begin < group.replicas.size();) {
         if (StagingAllocationSize(*capacity, group.slices[begin]) == 0 ||
             StagingAllocationSize(*capacity, group.slices[begin]) > *capacity) {
@@ -522,6 +524,7 @@ void SubmitStoreGroup(TransferSubmitter& submitter, Group& group,
             const size_t staged_size =
                 StagingAllocationSize(*capacity, candidate_bytes);
             if (staged_size == 0 || staged_size > *capacity) break;
+            if (end > begin && staged_size > chunk_limit) break;
             raw_bytes = candidate_bytes;
             deadline = std::min(deadline, deadline_for(end));
             replicas.push_back(group.replicas[end]);
